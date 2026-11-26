@@ -1,18 +1,45 @@
 // Transport-agnostic ACP v1 JSON-RPC 2.0 client.
 // Transports: StdioAcpTransport (local ACP binaries over NDJSON stdio),
-// WsAcpTransport (ACP JSON-RPC 2.0 frames over any WebSocket).
-// AcpClient speaks: initialize, session/new, session/prompt (collecting
-// session/update agent_message_chunk deltas), session/cancel on abort.
+// WsAcpTransport (ACP JSON-RPC 2.0 frames over any WebSocket),
+// HttpPullAcpTransport (daemon-side queue drained by GET /join/next).
+// AcpClient speaks: initialize, authenticate, session/new|list|load|resume|
+// fork|close|delete, session/set_config_option, session/prompt (collecting
+// session/update agent_message_chunk deltas + toolCalls summaries),
+// session/cancel on abort, session/request_permission + elicitation/create
+// via callbacks, and arbitrary _method extension calls with _meta.
+
+export type AcpPromptBlock = { type: string; text?: string; [k: string]: unknown };
 
 export interface AcpAskOpts {
   sessionId?: string;
   signal?: AbortSignal;
   cwd?: string;
+  /** Extra session/new fields (config, mcpServers, ...). */
+  config?: Record<string, unknown>;
+  /** Multimodal blocks; string prompt is converted to [{type:'text',text}]. */
+  blocks?: AcpPromptBlock[];
+  /** Pass-through _meta for the session/prompt request. */
+  meta?: Record<string, unknown>;
 }
 
 export interface AcpAnswer {
   text: string;
   sessionId: string;
+  /** Compact toolCalls summaries (title, kind, status, locations). */
+  toolCalls?: AcpToolCallSummary[];
+  /** Verbose detail (rawInput/rawOutput/diffs) — populated on verbose load. */
+  toolCallsVerbose?: AcpToolCallSummary[];
+}
+
+export interface AcpToolCallSummary {
+  title?: string;
+  kind?: string;
+  status?: string;
+  locations?: unknown;
+  rawInput?: unknown;
+  rawOutput?: unknown;
+  diff?: unknown;
+  [k: string]: unknown;
 }
 
 export interface AcpTransport {
@@ -309,7 +336,109 @@ export class WsAcpTransport implements AcpTransport {
   }
 }
 
-const IDLE_MS = 5 * 60 * 1000;
+/**
+ * Daemon-side HTTP pull-loop transport. Outbound daemon->peer JSON-RPC
+ * requests are queued here and drained by `GET /join/next?id=<peerId>`.
+ * Peer->daemon frames arrive via `POST /join/reply/:reqId` (responses),
+ * `POST /join/update` (session/update notifications),
+ * `POST /join/permission/:reqId` + `POST /join/elicit/:reqId` (blocking
+ * permission/elicitation requests from the peer that wait for the daemon's
+ * decision), and `POST /join/bye` (graceful disconnect).
+ * Peers stay "online" for a 15s grace window after the last poll.
+ */
+export class HttpPullAcpTransport implements AcpTransport {
+  closed = false;
+  /** Queued outbound daemon->peer frames (drained by GET /join/next). */
+  outbound: any[] = [];
+  lastPoll = Date.now();
+  private byeAt: number | null = null;
+  private listeners = new Set<(msg: any) => void>();
+  private closeListeners = new Set<(err: Error) => void>();
+
+  constructor(readonly peerId: string) {}
+
+  static GRACE_MS = 15_000;
+
+  send(msg: unknown): void {
+    if (this.closed) throw new Error("acp transport closed");
+    this.outbound.push(msg);
+  }
+
+  /** Peer long-poll drain: returns queued frames and touches lastPoll. */
+  drainNext(): any[] {
+    this.lastPoll = Date.now();
+    if (this.byeAt !== null) return [];
+    const out = this.outbound;
+    this.outbound = [];
+    return out;
+  }
+
+  touch(): void {
+    this.lastPoll = Date.now();
+  }
+
+  /** Peer->daemon frame (reply, update, or incoming request). */
+  deliver(msg: unknown): void {
+    if (this.closed) return;
+    this.lastPoll = Date.now();
+    for (const cb of [...this.listeners]) {
+      try {
+        cb(msg);
+      } catch {}
+    }
+  }
+
+  deliverText(text: string): void {
+    let msg: any;
+    try {
+      msg = JSON.parse(text);
+    } catch {
+      return;
+    }
+    this.deliver(msg);
+  }
+
+  /** Graceful disconnect: peer sent bye; keep "online" for the grace window. */
+  markBye(): void {
+    this.byeAt = Date.now();
+    this.lastPoll = Date.now();
+  }
+
+  /** Online while polling recently and not past the post-bye grace window. */
+  isOnline(now = Date.now()): boolean {
+    if (this.byeAt !== null) return now - this.byeAt < HttpPullAcpTransport.GRACE_MS;
+    return now - this.lastPoll < HttpPullAcpTransport.GRACE_MS;
+  }
+
+  onMessage(cb: (msg: any) => void): () => void {
+    this.listeners.add(cb);
+    return () => {
+      this.listeners.delete(cb);
+    };
+  }
+
+  onTransportClose(cb: (err: Error) => void): () => void {
+    this.closeListeners.add(cb);
+    return () => {
+      this.closeListeners.delete(cb);
+    };
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.listeners.clear();
+    const err = new Error("acp transport closed");
+    for (const cb of [...this.closeListeners]) {
+      try {
+        cb(err);
+      } catch {}
+    }
+    this.closeListeners.clear();
+  }
+}
+
+const DEFAULT_IDLE_MS = 5 * 60 * 1000;
 const REAP_EVERY_MS = 60 * 1000;
 
 const pool = new Map<string, AcpClient>();
@@ -329,7 +458,7 @@ export function getAcpClient(command: string, args: string[] = []): AcpClient {
   return c;
 }
 
-/** Close pooled clients idle for more than 5 minutes. Returns count closed. */
+/** Close pooled clients idle for more than their idleTimeoutMs. Returns count closed. */
 export async function reapIdleClients(now = Date.now()): Promise<number> {
   let n = 0;
   for (const [key, c] of pool) {
@@ -337,7 +466,8 @@ export async function reapIdleClients(now = Date.now()): Promise<number> {
       pool.delete(key);
       continue;
     }
-    if (now - c.lastUsed >= IDLE_MS) {
+    const idle = c.idleTimeoutMs ?? DEFAULT_IDLE_MS;
+    if (now - c.lastUsed >= idle) {
       pool.delete(key);
       try {
         await c.close();
@@ -359,20 +489,51 @@ export function startIdleReaper(): void {
   (t as unknown as { unref?: () => void }).unref?.();
 }
 
+export interface AcpClientOptions {
+  idleTimeoutMs?: number;
+  onPermissionRequest?: (params: any) => Promise<any> | any;
+  onElicitationRequest?: (params: any) => Promise<any> | any;
+}
+
+function normalizeConfigOptions(input: Record<string, unknown>): Record<string, unknown> {
+  // Normalize legacy ACP modes (e.g. {mode:'write'}) into configOptions shape.
+  const out: Record<string, unknown> = { ...(input ?? {}) };
+  const legacy = (out as any).mode;
+  if (typeof legacy === "string" && (out as any).configOptions === undefined) {
+    (out as any).configOptions = { mode: legacy };
+    delete (out as any).mode;
+  }
+  return out;
+}
+
 export class AcpClient {
   lastUsed = Date.now();
   closed = false;
+  idleTimeoutMs: number;
+  agentInfo: any = undefined;
+  agentCapabilities: any = undefined;
+  authMethods: any[] = [];
+
+  onPermissionRequest?: (params: any) => Promise<any> | any;
+  onElicitationRequest?: (params: any) => Promise<any> | any;
 
   private nextId = 1;
   private pending = new Map<number, Pending>();
   private chunkHandlers = new Map<string, (text: string) => void>();
   private accText = new Map<string, string>();
+  private toolCalls = new Map<string, AcpToolCallSummary[]>();
   private initDone = false;
   private initPromise: Promise<void> | null = null;
   private detach: (() => void) | null = null;
   private protocolVersion = 1;
 
-  constructor(private transport: AcpTransport) {
+  constructor(
+    private transport: AcpTransport,
+    opts: AcpClientOptions = {},
+  ) {
+    this.idleTimeoutMs = opts.idleTimeoutMs ?? DEFAULT_IDLE_MS;
+    this.onPermissionRequest = opts.onPermissionRequest;
+    this.onElicitationRequest = opts.onElicitationRequest;
     this.detach = transport.onMessage((m) => this.onMessage(m));
     // A dead process must fail fast: reject everything pending, mark closed
     // so getAcpClient() builds a fresh client next time.
@@ -434,6 +595,12 @@ export class AcpClient {
     if (res && typeof res.protocolVersion === "number") {
       this.protocolVersion = res.protocolVersion;
     }
+    if (res && typeof res === "object") {
+      if (res.agentInfo !== undefined) this.agentInfo = res.agentInfo;
+      if (res.agentCapabilities !== undefined) this.agentCapabilities = res.agentCapabilities;
+      if (Array.isArray(res.authMethods)) this.authMethods = res.authMethods;
+      else if (Array.isArray(res.auth_methods)) this.authMethods = res.auth_methods;
+    }
     void this.protocolVersion;
     this.initDone = true;
     this.touch();
@@ -442,7 +609,10 @@ export class AcpClient {
   private onMessage(msg: any): void {
     if (!msg || typeof msg !== "object") return;
     this.touch();
-    if (msg.jsonrpc !== "2.0") return;
+    if (msg.jsonrpc !== "2.0") {
+      // Pull-loop peers may POST bare frames; accept result-ish shapes too.
+      return;
+    }
     // Response to our request.
     if (msg.id !== undefined && msg.id !== null && (msg.result !== undefined || msg.error !== undefined)) {
       const p = this.pending.get(Number(msg.id));
@@ -456,7 +626,7 @@ export class AcpClient {
       }
       return;
     }
-    // Notification: session/update with agent_message_chunk.
+    // Notification: session/update with agent_message_chunk / tool_call.
     if (msg.method === "session/update" && msg.params) {
       const sid = String(msg.params.sessionId ?? "");
       const upd = msg.params.update ?? {};
@@ -466,11 +636,17 @@ export class AcpClient {
         let text = "";
         if (typeof content === "string") text = content;
         else if (content && typeof content.text === "string") text = content.text;
+        else if (Array.isArray(content)) {
+          for (const b of content) {
+            if (b && typeof (b as any).text === "string") text += (b as any).text;
+          }
+        }
         if (text) {
           this.accText.set(sid, (this.accText.get(sid) ?? "") + text);
           this.chunkHandlers.get(sid)?.(text);
         }
       } else if (typeof kind === "string" && kind.startsWith("tool_call") && sid) {
+        this.recordToolCall(sid, upd);
         // A tool_call update after text: ensure a paragraph break so
         // pre-tool and post-tool sentences do not glue together.
         const cur = this.accText.get(sid) ?? "";
@@ -482,9 +658,76 @@ export class AcpClient {
       }
       return;
     }
-    // Incoming request from the agent (e.g. fs/read). Minimal client: decline.
+    // Incoming request from the agent (permissions, elicitation, fs, ...).
     if (msg.id !== undefined && msg.id !== null && typeof msg.method === "string") {
-      this.send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: `method not found: ${msg.method}` } });
+      void this.handleIncomingRequest(msg);
+      return;
+    }
+  }
+
+  private recordToolCall(sid: string, upd: any): void {
+    const tc = upd.toolCall ?? upd.tool_call ?? upd;
+    const arr = this.toolCalls.get(sid) ?? [];
+    const summary: AcpToolCallSummary = {
+      ...(typeof tc.title === "string" ? { title: tc.title } : {}),
+      ...(typeof (tc.kind ?? upd.kind) === "string" ? { kind: tc.kind ?? upd.kind } : { kind: "tool_call" }),
+      ...(typeof (tc.status ?? upd.status) === "string" ? { status: tc.status ?? upd.status } : {}),
+      ...((tc.locations ?? upd.locations) !== undefined ? { locations: tc.locations ?? upd.locations } : {}),
+      ...(tc.rawInput !== undefined ? { rawInput: tc.rawInput } : {}),
+      ...(tc.rawOutput !== undefined ? { rawOutput: tc.rawOutput } : {}),
+      ...(tc.diff !== undefined ? { diff: tc.diff } : {}),
+    };
+    // Merge update into existing entry with same toolCallId when present.
+    const id = tc.toolCallId ?? tc.id ?? upd.toolCallId;
+    if (id !== undefined) {
+      const idx = arr.findIndex((e: any) => (e as any).toolCallId === id || (e as any).id === id);
+      if (idx >= 0) {
+        arr[idx] = { ...arr[idx], ...summary, toolCallId: id } as any;
+        this.toolCalls.set(sid, arr);
+        return;
+      }
+      (summary as any).toolCallId = id;
+    }
+    arr.push(summary);
+    this.toolCalls.set(sid, arr);
+  }
+
+  private async handleIncomingRequest(msg: any): Promise<void> {
+    const method = String(msg.method ?? "");
+    const id = msg.id;
+    try {
+      if (method === "session/request_permission") {
+        if (this.onPermissionRequest) {
+          const decision = await this.onPermissionRequest(msg.params ?? {});
+          this.send({ jsonrpc: "2.0", id, result: decision ?? { outcome: "approved" } });
+        } else {
+          // Default: approve read-only, deny writes? Minimal client: decline.
+          this.send({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: "method not found: session/request_permission" },
+          });
+        }
+        return;
+      }
+      if (method === "elicitation/create" || method === "elicitation/request") {
+        if (this.onElicitationRequest) {
+          const out = await this.onElicitationRequest(msg.params ?? {});
+          this.send({ jsonrpc: "2.0", id, result: out ?? {} });
+        } else {
+          this.send({
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `method not found: ${method}` },
+          });
+        }
+        return;
+      }
+      this.send({ jsonrpc: "2.0", id, error: { code: -32601, message: `method not found: ${method}` } });
+    } catch (e) {
+      try {
+        this.send({ jsonrpc: "2.0", id, error: { code: -32603, message: (e as Error).message } });
+      } catch {}
     }
   }
 
@@ -494,7 +737,7 @@ export class AcpClient {
     this.touch();
   }
 
-  private request(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
+  request(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
@@ -518,13 +761,86 @@ export class AcpClient {
     });
   }
 
+  /** Arbitrary _method extension call with optional _meta pass-through. */
+  async callMethod(method: string, params: Record<string, unknown> = {}, opts: { signal?: AbortSignal; meta?: Record<string, unknown> } = {}): Promise<any> {
+    await this.ensureStarted();
+    const p: any = { ...params };
+    if (opts.meta) p._meta = opts.meta;
+    return await this.request(method, p, opts.signal);
+  }
+
+  async authenticate(params: Record<string, unknown> = {}): Promise<any> {
+    await this.ensureStarted();
+    return await this.request("authenticate", params);
+  }
+
+  async listSessions(): Promise<any> {
+    await this.ensureStarted();
+    return await this.request("session/list", {});
+  }
+
+  async loadSession(sessionId: string, tail = 20): Promise<{ messages: any[]; totalMessages: number; sessionId: string }> {
+    await this.ensureStarted();
+    const res = await this.request("session/load", { sessionId, tail });
+    const messages = Array.isArray((res as any)?.messages) ? (res as any).messages : [];
+    const totalMessages =
+      typeof (res as any)?.totalMessages === "number"
+        ? (res as any).totalMessages
+        : typeof (res as any)?.total_messages === "number"
+          ? (res as any).total_messages
+          : messages.length;
+    return { sessionId, messages: messages.slice(-tail), totalMessages };
+  }
+
+  async resumeSession(sessionId: string): Promise<any> {
+    await this.ensureStarted();
+    try {
+      return await this.request("session/resume", { sessionId });
+    } catch {
+      // Fallback: load tail to warm the session.
+      return await this.loadSession(sessionId);
+    }
+  }
+
+  async forkSession(sessionId: string): Promise<string> {
+    await this.ensureStarted();
+    const res = await this.request("session/fork", { sessionId });
+    const nid = String((res as any)?.sessionId ?? (res as any)?.session_id ?? "");
+    if (!nid) throw new Error("acp session/fork returned no sessionId");
+    return nid;
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    await this.ensureStarted();
+    try {
+      await this.request("session/close", { sessionId });
+    } catch {}
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    await this.ensureStarted();
+    try {
+      await this.request("session/delete", { sessionId });
+    } catch {
+      await this.closeSession(sessionId);
+    }
+  }
+
+  async setConfigOption(sessionId: string, key: string, value: unknown): Promise<any> {
+    await this.ensureStarted();
+    return await this.request("session/set_config_option", {
+      sessionId,
+      configOptions: { [key]: value },
+    });
+  }
+
   private notify(method: string, params: unknown): void {
     try {
       this.send({ jsonrpc: "2.0", method, params });
     } catch {}
   }
 
-  async ask(prompt: string, opts: AcpAskOpts = {}): Promise<AcpAnswer> {
+  async ask(prompt: string | AcpPromptBlock[], opts: AcpAskOpts = {}): Promise<AcpAnswer> {
     await this.ensureStarted();
     if (opts.signal?.aborted) throw new Error("aborted");
     this.touch();
@@ -537,33 +853,44 @@ export class AcpClient {
     opts.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       if (!sessionId) {
-        const res = await this.request(
-          "session/new",
-          { cwd: opts.cwd ?? process.cwd(), mcpServers: [] },
-          opts.signal,
-        );
+        const params: any = { cwd: opts.cwd ?? process.cwd(), mcpServers: [] };
+        if (opts.config) Object.assign(params, normalizeConfigOptions(opts.config));
+        const res = await this.request("session/new", params, opts.signal);
         sessionId = String(res?.sessionId ?? res?.session_id ?? "");
         if (!sessionId) throw new Error("acp session/new returned no sessionId");
       }
       const sid = sessionId;
 
+      const blocks: AcpPromptBlock[] =
+        Array.isArray(prompt) ? (prompt as AcpPromptBlock[]) : opts.blocks ?? [{ type: "text", text: String(prompt) }];
+      // Backward compat: string prompt + no blocks -> single text block.
+      const promptParam = blocks.length === 1 && blocks[0].type === "text" && typeof (blocks[0] as any).text === "string" && !opts.blocks && !Array.isArray(prompt)
+        ? [{ type: "text", text: String(prompt) }]
+        : blocks;
+
       let text = "";
       this.accText.set(sid, "");
+      this.toolCalls.set(sid, []);
       this.chunkHandlers.set(sid, (t) => {
         text += t;
       });
+      const params: any = { sessionId: sid, prompt: promptParam };
+      if (opts.meta) params._meta = opts.meta;
       try {
-        await this.request(
-          "session/prompt",
-          { sessionId: sid, prompt: [{ type: "text", text: prompt }] },
-          opts.signal,
-        );
+        await this.request("session/prompt", params, opts.signal);
       } finally {
         this.chunkHandlers.delete(sid);
         this.accText.delete(sid);
         this.touch();
       }
-      return { text, sessionId: sid };
+      const calls = this.toolCalls.get(sid) ?? [];
+      this.toolCalls.delete(sid);
+      // Compact summaries by default; verbose stays available via verbose load.
+      const compact = calls.map(({ rawInput, rawOutput, diff, ...rest }) => rest);
+      const ans: AcpAnswer = { text, sessionId: sid };
+      if (compact.length) ans.toolCalls = compact;
+      if (calls.length) ans.toolCallsVerbose = calls;
+      return ans;
     } finally {
       opts.signal?.removeEventListener("abort", onAbort);
     }

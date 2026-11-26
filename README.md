@@ -21,10 +21,16 @@ agents ask <to> <prompt...> [--no-wait]  # sync ask, or async with --no-wait
 agents allow <peerId> <agent...>         # let a paired peer ask agents (owner only)
 agents deny <peerId> <agent...>          # remove agents from a peer's allow list
 agents revoke <peerId>                   # revoke a paired peer (owner only)
-agents wrap [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>
-agents add <id> --wrap ... -- <cmd...> | -- <acp-cmd...> | --http <url> | --ws <url>
+agents bridge [--worker] [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>
+agents wrap [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>  # alias of bridge
+agents verify <target> | -- <acp-cmd...>
+agents add <id> --bridge|--wrap [--worker] [--extract <p>] [--timeout <ms>] -- <cmd...>
+agents add <id> [--description <d>] [--concurrency <n>] -- <acp-cmd...>
+agents add <id> [--description <d>] --http <url> [--token <t>]
+agents add <id> [--description <d>] --ws <url> [--token <t>]
+agents add <id> --worker -- <cmd...>
 agents remove <id>                       # alias: agents rm <id>
-agents mcp [--as <caller-id>]            # stdio MCP server (2 tools)
+agents mcp [--as <caller-id>]            # stdio MCP server (4 tools)
 agents serve [--port 19888] [--expose]   # run the daemon (auto-started otherwise)
 agents --version | --help
 ```
@@ -33,23 +39,33 @@ agents --version | --help
 (`opentunnel`); without it (or when `opentunnel` is not installed) the local
 URL is used. The pairing `url` reflects the public URL when exposed.
 
-As an MCP server it exposes exactly 2 tools:
+As an MCP server it exposes exactly 4 tools:
 
-- `agents_list` → peer roster with status
-- `agents_ask` → ask an agent, or check a task
-  - Start: `{to, prompt, sessionId?, wait?}` — sync (`wait:true`, default)
-    or async (`wait:false` → `{ taskId }`)
-  - Check: `{taskId}` → that task's current record (status; `text` when
-    done, `error` when failed)
+- `agents_list` → peer roster (compact; drill in with `{agent, sessions?, refresh?}`)
+- `agents_session` → explicit session management (`new|list|load|resume|fork|close|delete`)
+- `agents_send` → start a turn (sync or async; reports `needs_input` when interactive input is required)
+- `agents_task` → check/wait (`any|all`) / respond to / cancel tasks
+  - `agents_send`: Start `{to, prompt, sessionId?, wait?, cwd?, config?, blocks?}` —
+    sync (`wait:true`, default) or async (`wait:false` → `{ taskId }`).
+    Returns compact `toolCalls` summaries; `{ status: 'needs_input', taskId,
+    pendingInput }` when interactive input (permission/elicitation) is required.
+  - `agents_task`: Check `{taskId}` (add `verbose:true` for full
+    `rawInput`/`rawOutput`/diffs), wait `{taskIds, wait: 'any'|'all', timeoutMs}`,
+    answer `{taskId, respond}`, cancel `{taskId, cancel:true}`.
+  - `agents_session`: `{agent, action: new|list|load|resume|fork|close|delete,
+    sessionId?, cwd?, tail?}` (`tail` defaults to 20 with `totalMessages`).
+  - `agents_list`: default compact roster (`id`, `status`, `description`,
+    capability tags); `{agent, sessions?, refresh?}` drills into
+    `configOptions`, `authMethods`, and live sessions.
 
 It also speaks `notifications/cancelled` (aborts an in-flight sync
-`agents_ask`). Caller identity comes from the MCP `initialize`
-`clientInfo.name` (or `--as <id>`) and is forwarded as the first hop of
-the 3-hop loop-guard trace.
+`agents_send`) and forwards `notifications/progress`. Caller identity comes
+from the MCP `initialize` `clientInfo.name` (or `--as <id>`) and is forwarded
+as the first hop of the 3-hop loop-guard trace.
 
-Non-blocking asks: run `agents_ask` with `wait:true` inside a background
+Non-blocking asks: run `agents_send` with `wait:true` inside a background
 subagent, or run it with `wait:false` and then check the task with
-`agents_ask {"taskId": "<id>"}`.
+`agents_task {"taskId": "<id>"}`.
 
 ## Custom peers
 
@@ -81,6 +97,20 @@ Behind-NAT ACP agents connect with a pairing token instead:
 # then raw ACP JSON-RPC 2.0 frames.
 wscat -H "Authorization: Bearer <token>" -c 'wss://host/join'
 ```
+
+Headerless browsers/extensions (no custom headers) connect without
+`Authorization` and prove the token in the first frame instead:
+`{"t":"hello","id":"...","name":"...","token":"<pairing-token>"}` (strict 5s
+hello timeout; missing/invalid tokens close with `4401`). `?token=` query
+params are always rejected with `401`. A paired token binds the socket to the
+registered peer id (hello `id` spoofing is ignored).
+
+Library-free workers (Selenium in `tmux`, bash loops, Workers, CI) use the
+HTTP pull-loop instead (Bearer auth): `GET /join/next?id=<peerId>`
+(long-poll) drains daemon→peer requests; `POST /join/reply/:reqId`,
+`POST /join/update`, `POST /join/permission/:reqId`,
+`POST /join/elicit/:reqId` answer; `POST /join/bye` leaves (15s grace window
+keeps the peer `online`).
 
 The agent shows as `online` while the socket is open and `offline` on close.
 Local ACP agents can be exposed upstream over `GET /acp?agent=<id>`
@@ -155,7 +185,27 @@ Route table:
 config file, closes its open `/join` socket (peer shows `offline`,
 `peer.revoked` event), and returns `{ok:true, id}` (`404` when unknown).
 
-## agents wrap
+## Peer description, concurrency & capability cache
+
+Peers may declare `description` (routing signal), `concurrency` (max parallel
+turns; default 1 for stateful inbound/pull workers, unlimited for native ACP —
+extra turns queue FIFO and honor abort), and `idleTimeoutMs`. `GET /agents`
+serves the roster from a disk cache (`~/.config/orkestrate/cache.json` or
+`AGENTS_CACHE`) and never cold-spawns binaries; `GET /agents?refresh=1` or
+`GET /agents/:id` probes live (`agentInfo`, `agentCapabilities`,
+`authMethods`, `configOptions`).
+
+Implicit turns reuse the caller's idle sticky session (`sessionReused: true`)
+or auto-open a parallel session while it is busy (`sessionReused: false`); an
+explicit busy `sessionId` fails fast with `409 { error: 'session busy',
+blockingTaskId }`.
+
+Tasks waiting on interactive input report `status: 'needs_input'` with
+`pendingInput`; wake them with `POST /tasks/:id/respond` or wait efficiently
+with `POST /tasks/wait { taskIds, wait: 'any'|'all', timeoutMs }`.
+`GET /tasks/:id?verbose=1` returns full tool-call detail.
+
+## agents bridge (agents wrap is its alias)
 
 Turn any stdin/stdout CLI into an ACP agent on stdio:
 
@@ -175,6 +225,22 @@ agents wrap --timeout 60000 -- slow-cmd
   is surfaced.
 - Non-zero exit throws `wrap command exited (<code>): <stderr-or-stdout-tail>`.
 - `session/cancel` (and `--timeout`) kills the child (TERM, then KILL).
+
+## agents verify
+
+ACP TCK against a stdio command, a `ws://` URL, or a live daemon peer:
+
+```bash
+agents verify -- ./my-agent --acp
+agents verify ws://edge.example.com/acp
+agents verify mybot
+```
+
+Checks `initialize`, declared `agentCapabilities`, `session/new`,
+`session/prompt`, and `session/cancel`. Authors: see
+`skills/create-acp-agent/SKILL.md` for the full contract (native SDKs,
+`/join` first-frame auth, `/join/next` pull-loop, `agents bridge --worker`,
+one-shot CLI, adapter) and close the loop with `agents verify`.
 
 ## agents add / remove
 

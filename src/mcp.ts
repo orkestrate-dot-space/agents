@@ -1,12 +1,12 @@
 // Stdio JSON-RPC 2.0 MCP server.
 // Caller identity: initialize clientInfo.name (or --as <id>).
-// Exposes exactly 2 tools: agents_list, agents_ask.
-// agents_ask also checks a running task: call it with {taskId}.
-// notifications/cancelled aborts an in-flight sync agents_ask.
+// Exposes 4 sharp tools: agents_list, agents_session, agents_send, agents_task.
+// agents_send also checks interactive input ({status:'needs_input'}).
+// notifications/cancelled aborts an in-flight sync agents_send.
 
 import { daemonBase, ensureDaemon, loadOwnerToken } from "./daemon";
 
-export const MCP_VERSION = "0.1.0";
+export const MCP_VERSION = "0.2.0";
 
 export type DaemonTransport = (path: string, init?: RequestInit) => Promise<any>;
 
@@ -18,6 +18,23 @@ export interface McpHandlerOptions {
 
 function mcpError(code: number, message: string, data?: unknown): any {
   return { code, message, ...(data !== undefined ? { data } : {}) };
+}
+
+function textBlock(text: string): any {
+  return { type: "text", text };
+}
+
+function toContent(result: any): any[] {
+  const content: any[] = [];
+  if (Array.isArray(result?.images)) {
+    for (const img of result.images) {
+      if (img && typeof img.data === "string") {
+        content.push({ type: "image", data: img.data, mimeType: img.mimeType ?? "image/png" });
+      }
+    }
+  }
+  content.push(textBlock(JSON.stringify(result)));
+  return content;
 }
 
 export function createMcpHandler(opts: McpHandlerOptions = {}) {
@@ -45,6 +62,7 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
     });
 
   let callerId = opts.as ?? "unknown";
+  let progressToken: string | number | undefined;
   const inflight = new Map<string | number, AbortController>();
 
   async function dispatch(method: string, params: any = {}, reqId?: string | number): Promise<any> {
@@ -60,6 +78,9 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
       }
       case "notifications/initialized":
         return null;
+      case "notifications/progress":
+        // Forwarded progress from agents (no-op acknowledgement).
+        return null;
       case "notifications/cancelled": {
         const rid = params?.requestId ?? params?.requestid;
         if (rid !== undefined && inflight.has(rid)) {
@@ -73,13 +94,42 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
           tools: [
             {
               name: "agents_list",
-              description: "List agent peers with status.",
-              inputSchema: { type: "object", properties: {}, additionalProperties: false },
+              description:
+                "List agent peers (compact roster with description/capabilities). Drill in: {agent, sessions?, refresh?} for configOptions/authMethods/sessions.",
+              annotations: { readOnlyHint: true },
+              inputSchema: {
+                type: "object",
+                properties: {
+                  agent: { type: "string" },
+                  sessions: { type: "boolean" },
+                  refresh: { type: "boolean" },
+                },
+                additionalProperties: false,
+              },
             },
             {
-              name: "agents_ask",
+              name: "agents_session",
               description:
-                "Ask an agent. Start: {to, prompt, sessionId?, wait?}. Check a task: {taskId}.",
+                "Manage ACP sessions: {agent, action: new|list|load|resume|fork|close|delete|set_config_option, sessionId?, cwd?, tail?, key?, value?}.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  agent: { type: "string" },
+                  action: { type: "string" },
+                  sessionId: { type: "string" },
+                  cwd: { type: "string" },
+                  tail: { type: "number" },
+                  key: { type: "string" },
+                  value: {},
+                },
+                required: ["agent", "action"],
+                additionalProperties: false,
+              },
+            },
+            {
+              name: "agents_send",
+              description:
+                "Start a turn: {to, prompt, sessionId?, wait?, cwd?, config?, blocks?}. Returns text + compact toolCalls; or {status:'needs_input', taskId, pendingInput}.",
               inputSchema: {
                 type: "object",
                 properties: {
@@ -87,7 +137,29 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
                   prompt: { type: "string" },
                   sessionId: { type: "string" },
                   wait: { type: "boolean" },
+                  cwd: { type: "string" },
+                  config: { type: "object" },
+                  blocks: { type: "array" },
                   taskId: { type: "string" },
+                },
+                required: [],
+                additionalProperties: false,
+              },
+            },
+            {
+              name: "agents_task",
+              description:
+                "Inspect/wait/respond/cancel tasks: {taskId?, taskIds?, wait?: any|all, timeoutMs?, verbose?, respond?, cancel?}.",
+              inputSchema: {
+                type: "object",
+                properties: {
+                  taskId: { type: "string" },
+                  taskIds: { type: "array" },
+                  wait: { type: ["string", "boolean"] },
+                  timeoutMs: { type: "number" },
+                  verbose: { type: "boolean" },
+                  respond: {},
+                  cancel: { type: "boolean" },
                 },
                 required: [],
                 additionalProperties: false,
@@ -99,16 +171,58 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
         const name = params?.name;
         const args = params?.arguments ?? {};
         if (name === "agents_list") {
-          const r = await transport("/agents");
-          return { content: [{ type: "text", text: JSON.stringify(r) }] };
+          if (typeof args.agent === "string" && args.agent) {
+            const r = await transport(`/agents/${encodeURIComponent(args.agent)}${args.refresh ? "?refresh=1" : ""}`);
+            let sessions: any = undefined;
+            if (args.sessions) {
+              try {
+                sessions = await transport("/sessions/list", {
+                  method: "POST",
+                  body: JSON.stringify({ to: args.agent }),
+                });
+              } catch {}
+            }
+            return { content: [textBlock(JSON.stringify({ ...(r as any)?.agent, ...(sessions ? { sessions } : {}) }))] };
+          }
+          const r = await transport(`/agents${args.refresh ? "?refresh=1" : ""}`);
+          return { content: [textBlock(JSON.stringify(r))] };
         }
-        if (name === "agents_ask") {
-          if (typeof args.taskId === "string" && args.taskId) {
-            const r = await transport(`/tasks/${encodeURIComponent(args.taskId)}`);
-            return { content: [{ type: "text", text: JSON.stringify(r.task ?? r) }] };
+        if (name === "agents_session") {
+          if (typeof args.agent !== "string" || typeof args.action !== "string") {
+            throw mcpError(-32602, "agents_session needs {agent, action}");
+          }
+          const action = args.action;
+          const map: Record<string, string> = {
+            new: "new",
+            list: "list",
+            load: "load",
+            resume: "resume",
+            fork: "fork",
+            close: "close",
+            delete: "delete",
+            set_config_option: "set_config_option",
+          };
+          if (!map[action]) throw mcpError(-32602, `unknown session action: ${action}`);
+          const r = await transport(`/sessions/${map[action]}`, {
+            method: "POST",
+            body: JSON.stringify({
+              to: args.agent,
+              sessionId: args.sessionId,
+              cwd: args.cwd,
+              tail: args.tail ?? 20,
+              key: args.key,
+              value: args.value,
+            }),
+          });
+          return { content: [textBlock(JSON.stringify(r))] };
+        }
+        if (name === "agents_send") {
+          if (typeof args.taskId === "string" && args.taskId && !args.to) {
+            const r = await transport(`/tasks/${encodeURIComponent(args.taskId)}${args.verbose ? "?verbose=1" : ""}`);
+            return { content: toContent(r.task ?? r) };
           }
           if (typeof args.to !== "string" || typeof args.prompt !== "string") {
-            throw mcpError(-32602, "agents_ask needs {taskId} or {to, prompt}");
+            throw mcpError(-32602, "agents_send needs {to, prompt} or {taskId}");
           }
           const ctl = new AbortController();
           if (reqId !== undefined) inflight.set(reqId, ctl);
@@ -122,20 +236,62 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
                 wait: args.wait ?? true,
                 from: callerId,
                 trace: [callerId],
+                cwd: args.cwd,
+                config: args.config,
+                blocks: args.blocks,
+                ...(params?._meta?.progressToken !== undefined ? { _meta: { progressToken: params._meta.progressToken } } : {}),
               }),
               signal: ctl.signal,
             });
-            let text = JSON.stringify(r);
-            if ((args.wait ?? true) === false && typeof (r as any)?.taskId === "string") {
-              text += `\nCheck it later with agents_ask {"taskId": "${(r as any).taskId}"}.`;
+            progressToken = params?._meta?.progressToken;
+            void progressToken;
+            let hint = "";
+            if ((r as any)?.status === "needs_input") {
+              hint = `Respond with agents_task {"taskId": "${(r as any).taskId}", "respond": ...}.`;
+            } else if ((args.wait ?? true) === false && typeof (r as any)?.taskId === "string") {
+              hint = `Check it later with agents_task {"taskId": "${(r as any).taskId}"}.`;
             }
-            return { content: [{ type: "text", text }] };
+            const blocks = toContent(r);
+            if (hint) blocks.push(textBlock(hint));
+            return { content: blocks };
           } catch (e) {
             if (ctl.signal.aborted) throw mcpError(-32800, "request cancelled");
             throw mcpError(-32603, (e as Error).message);
           } finally {
             if (reqId !== undefined) inflight.delete(reqId);
           }
+        }
+        if (name === "agents_task") {
+          const ids: string[] = Array.isArray(args.taskIds)
+            ? args.taskIds.map((x: unknown) => String(x))
+            : typeof args.taskId === "string"
+              ? [args.taskId]
+              : [];
+          if (args.cancel) {
+            if (!ids.length) throw mcpError(-32602, "agents_task cancel needs {taskId}");
+            const r = await transport(`/tasks/${encodeURIComponent(ids[0])}/cancel`, { method: "POST", body: "{}" });
+            return { content: [textBlock(JSON.stringify(r.task ?? r))] };
+          }
+          if (args.respond !== undefined) {
+            if (!ids.length) throw mcpError(-32602, "agents_task respond needs {taskId}");
+            const r = await transport(`/tasks/${encodeURIComponent(ids[0])}/respond`, {
+              method: "POST",
+              body: JSON.stringify({ response: args.respond, wait: args.wait !== false }),
+            });
+            return { content: [textBlock(JSON.stringify(r.task ?? r))] };
+          }
+          if (ids.length > 1 || args.wait === "any" || args.wait === "all") {
+            const r = await transport("/tasks/wait", {
+              method: "POST",
+              body: JSON.stringify({ taskIds: ids, wait: args.wait ?? "any", timeoutMs: args.timeoutMs ?? 30_000 }),
+            });
+            return { content: [textBlock(JSON.stringify(r))] };
+          }
+          if (ids.length === 1) {
+            const r = await transport(`/tasks/${encodeURIComponent(ids[0])}${args.verbose ? "?verbose=1" : ""}`);
+            return { content: [textBlock(JSON.stringify(r.task ?? r))] };
+          }
+          throw mcpError(-32602, "agents_task needs {taskId} or {taskIds + wait}");
         }
         throw mcpError(-32601, `unknown tool: ${name}`);
       }

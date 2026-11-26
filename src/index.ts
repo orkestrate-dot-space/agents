@@ -1,5 +1,5 @@
 #!/usr/bin/env bun
-// agents CLI: pair | link | list | ask | mcp | serve | wrap | add | remove. Auto-starts the daemon.
+// agents CLI: pair | link | list | ask | mcp | serve | bridge | wrap | verify | add | remove. Auto-starts the daemon.
 
 import { resolve } from "node:path";
 import {
@@ -15,9 +15,11 @@ import { runMcpStdio } from "./mcp";
 import { qrText } from "./qr";
 import { maybeExpose } from "./tunnel";
 import { runWrap } from "./wrap";
+import { runBridge } from "./bridge";
+import { runVerify } from "./verify";
 import pkg from "../package.json";
 
-const VERSION = (pkg as any)?.version ?? "0.1.0";
+const VERSION = (pkg as any)?.version ?? "0.2.0";
 
 const USAGE = `agents ${VERSION} — zero-config multi-agent router (pure ACP + OpenTunnel core)
 
@@ -29,14 +31,19 @@ const USAGE = `agents ${VERSION} — zero-config multi-agent router (pure ACP + 
   agents allow <peerId> <agent...>         let a paired peer ask agents (owner only)
   agents deny <peerId> <agent...>          remove agents from a peer's allow list
   agents revoke <peerId>                   revoke a paired peer token (owner only)
-  agents wrap [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>  run as ACP agent on stdio
-  agents add <id> --wrap [--extract <p>] [--timeout <ms>] -- <cmd...>
-                                           add a wrapped CLI as a peer
-  agents add <id> -- <acp-cmd...>          add a local ACP binary as a peer
-  agents add <id> --http <url> [--token <t>]  add an HTTP peer
-  agents add <id> --ws <url> [--token <t>]    add a WS peer
+  agents bridge [--worker] [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>
+                                           run a CLI as ACP agent (one-shot or pull-loop worker)
+  agents wrap [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>
+                                           alias of agents bridge (one-shot)
+  agents verify <target> | -- <acp-cmd...> ACP TCK: initialize/capabilities/session/prompt/cancel
+  agents add <id> --bridge|--wrap [--extract <p>] [--timeout <ms>] -- <cmd...>
+                                           add a wrapped/bridged CLI as a peer
+  agents add <id> [--description <d>] [--concurrency <n>] -- <acp-cmd...>
+  agents add <id> [--description <d>] --http <url> [--token <t>]
+  agents add <id> [--description <d>] --ws <url> [--token <t>]
+  agents add <id> --worker -- <cmd...>      add a pull-loop worker peer
   agents remove <id> | agents rm <id>      remove a custom peer (owner only)
-  agents mcp [--as <caller-id>]            stdio MCP server (2 tools)
+  agents mcp [--as <caller-id>]            stdio MCP server (4 tools)
   agents serve [--port <n>] [--expose]     run the daemon (auto-started otherwise)
   agents --version | --help
 `;
@@ -98,11 +105,11 @@ async function cmdList(): Promise<void> {
   await ensureDaemon();
   const res = await fetch(daemonBase() + "/agents", { headers: { ...ownerHeaders() } });
   const j = (await res.json()) as {
-    agents: Array<{ id: string; kind: string; status: string; detail?: string }>;
+    agents: Array<{ id: string; kind: string; status: string; detail?: string; description?: string }>;
     paired?: Array<{ id: string; allow: string[] }>;
   };
   for (const a of j.agents ?? []) {
-    console.log(`${a.id}\t${a.status}\t${a.kind}${a.detail ? "\t" + a.detail : ""}`);
+    console.log(`${a.id}\t${a.status}\t${a.kind}${a.detail ? "\t" + a.detail : ""}${a.description ? "\t" + a.description : ""}`);
   }
   for (const p of j.paired ?? []) {
     console.log(`allow\t${p.id}\t${(p.allow ?? []).join(",")}`);
@@ -139,7 +146,9 @@ async function cmdAsk(rest: string[]): Promise<void> {
     process.exit(1);
   }
   if (wait) {
-    if (j.text !== undefined) console.log(j.text);
+    if (j.status === "needs_input") {
+      console.log(JSON.stringify(j));
+    } else if (j.text !== undefined) console.log(j.text);
     else console.log(JSON.stringify(j));
   } else {
     console.log(j.taskId);
@@ -214,11 +223,33 @@ async function postPeer(body: unknown): Promise<any> {
   return j;
 }
 
+function bridgeArgsFor(id: string, worker: boolean, extract?: string, timeout?: string): string[] {
+  if (hasAgentsBin()) {
+    return [
+      "bridge",
+      ...(worker ? ["--worker"] : []),
+      "--name",
+      id,
+      ...(extract ? ["--extract", extract] : []),
+      ...(timeout ? ["--timeout", String(timeout)] : []),
+    ];
+  }
+  return [
+    resolve(import.meta.dir, "index.ts"),
+    "bridge",
+    ...(worker ? ["--worker"] : []),
+    "--name",
+    id,
+    ...(extract ? ["--extract", extract] : []),
+    ...(timeout ? ["--timeout", String(timeout)] : []),
+  ];
+}
+
 async function cmdAdd(rest: string[]): Promise<void> {
   const [id, ...args] = rest;
   if (!id) {
     console.error(
-      "usage: agents add <id> (--wrap [--extract <p>] [--timeout <ms>] -- <cmd...> | -- <acp-cmd...> | --http <url> [--token <t>] | --ws <url> [--token <t>])",
+      "usage: agents add <id> (--bridge|--wrap [--worker] [--extract <p>] [--timeout <ms>] [--description <d>] [--concurrency <n>] -- <cmd...> | -- <acp-cmd...> | --http <url> [--token <t>] | --ws <url> [--token <t>])",
     );
     process.exit(2);
   }
@@ -226,56 +257,55 @@ async function cmdAdd(rest: string[]): Promise<void> {
     console.error(`error: invalid peer id: ${id}`);
     process.exit(1);
   }
-  // Mode 1: --wrap
-  if (args.includes("--wrap")) {
-    let extract: string | undefined;
-    let timeout: string | undefined;
-    const dashIdx = args.indexOf("--");
-    const flagPart = dashIdx >= 0 ? args.slice(0, dashIdx) : args;
-    const cmd = dashIdx >= 0 ? args.slice(dashIdx + 1) : [];
+  const dashIdx = args.indexOf("--");
+  const flagPart = dashIdx >= 0 ? args.slice(0, dashIdx) : args;
+  const cmd = dashIdx >= 0 ? args.slice(dashIdx + 1) : [];
+  const getFlag = (name: string): string | undefined => {
     for (let i = 0; i < flagPart.length; i++) {
       const a = flagPart[i];
-      if (a === "--wrap") continue;
-      else if (a === "--extract") extract = flagPart[++i];
-      else if (a.startsWith("--extract=")) extract = a.slice("--extract=".length);
-      else if (a === "--timeout") timeout = flagPart[++i];
-      else if (a.startsWith("--timeout=")) timeout = a.slice("--timeout=".length);
-      else {
-        console.error(`error: unknown flag for add --wrap: ${a}`);
-        process.exit(2);
-      }
+      if (a === `--${name}`) return flagPart[++i];
+      if (a.startsWith(`--${name}=`)) return a.slice(name.length + 3);
+    }
+    return undefined;
+  };
+  const hasFlag = (name: string): boolean => flagPart.includes(`--${name}`);
+  const description = getFlag("description");
+  const concRaw = getFlag("concurrency");
+  const concurrency = concRaw !== undefined ? Number(concRaw) : undefined;
+  const idleRaw = getFlag("idleTimeoutMs") ?? getFlag("idle-timeout");
+  const idleTimeoutMs = idleRaw !== undefined ? Number(idleRaw) : undefined;
+  const commonExtra: Record<string, unknown> = {
+    ...(description ? { description } : {}),
+    ...(typeof concurrency === "number" && Number.isFinite(concurrency) ? { concurrency } : {}),
+    ...(typeof idleTimeoutMs === "number" && Number.isFinite(idleTimeoutMs) ? { idleTimeoutMs } : {}),
+  };
+  // Mode 1: --bridge / --wrap (bridge is canonical; wrap is a backward-compatible alias)
+  if (hasFlag("bridge") || hasFlag("wrap")) {
+    const extract = getFlag("extract");
+    const timeout = getFlag("timeout");
+    const worker = hasFlag("worker");
+    for (const a of flagPart) {
+      if (["--bridge", "--wrap", "--worker"].includes(a)) continue;
+      if (a === "--extract" || a.startsWith("--extract=") || a === "--timeout" || a.startsWith("--timeout=")) continue;
+      if (a === "--description" || a.startsWith("--description=") || a === "--concurrency" || a.startsWith("--concurrency=")) continue;
+      if (a === "--idleTimeoutMs" || a.startsWith("--idleTimeoutMs=") || a === "--idle-timeout" || a.startsWith("--idle-timeout=")) continue;
+      console.error(`error: unknown flag for add --bridge: ${a}`);
+      process.exit(2);
     }
     if (cmd.length === 0) {
-      console.error("usage: agents add <id> --wrap [--extract <path>] [--timeout <ms>] -- <command> [args...]");
+      console.error("usage: agents add <id> --bridge [--worker] [--extract <path>] [--timeout <ms>] -- <command> [args...]");
       process.exit(2);
     }
     let acpCommand: string;
     let acpArgs: string[];
     if (hasAgentsBin()) {
       acpCommand = "agents";
-      acpArgs = [
-        "wrap",
-        "--name",
-        id,
-        ...(extract ? ["--extract", extract] : []),
-        ...(timeout ? ["--timeout", String(timeout)] : []),
-        "--",
-        ...cmd,
-      ];
+      acpArgs = [...bridgeArgsFor(id, worker, extract, timeout), "--", ...cmd];
     } else {
       acpCommand = process.execPath;
-      acpArgs = [
-        resolve(import.meta.dir, "index.ts"),
-        "wrap",
-        "--name",
-        id,
-        ...(extract ? ["--extract", extract] : []),
-        ...(timeout ? ["--timeout", String(timeout)] : []),
-        "--",
-        ...cmd,
-      ];
+      acpArgs = [...bridgeArgsFor(id, worker, extract, timeout), "--", ...cmd];
     }
-    await postPeer({ id, acp: { command: acpCommand, args: acpArgs } });
+    await postPeer({ id, acp: { command: acpCommand, args: acpArgs }, ...commonExtra });
     console.log(`added ${id}`);
     return;
   }
@@ -294,7 +324,7 @@ async function cmdAdd(rest: string[]): Promise<void> {
       console.error("usage: agents add <id> --http <url> [--token <tok>]");
       process.exit(2);
     }
-    await postPeer({ id, http: { url, ...(token ? { token } : {}) } });
+    await postPeer({ id, http: { url, ...(token ? { token } : {}) }, ...commonExtra });
     console.log(`added ${id}`);
     return;
   }
@@ -313,20 +343,18 @@ async function cmdAdd(rest: string[]): Promise<void> {
       console.error("usage: agents add <id> --ws <url> [--token <tok>]");
       process.exit(2);
     }
-    await postPeer({ id, ws: { url, ...(token ? { token } : {}) } });
+    await postPeer({ id, ws: { url, ...(token ? { token } : {}) }, ...commonExtra });
     console.log(`added ${id}`);
     return;
   }
   // Mode 2: -- <acp-cmd...>
-  const dashIdx = args.indexOf("--");
-  const cmd = dashIdx >= 0 ? args.slice(dashIdx + 1) : args;
   if (cmd.length === 0) {
     console.error(
-      "usage: agents add <id> (--wrap [--extract <p>] [--timeout <ms>] -- <cmd...> | -- <acp-cmd...> | --http <url> [--token <t>] | --ws <url> [--token <t>])",
+      "usage: agents add <id> (--bridge [--worker] [--extract <p>] [--timeout <ms>] -- <cmd...> | -- <acp-cmd...> | --http <url> [--token <t>] | --ws <url> [--token <t>])",
     );
     process.exit(2);
   }
-  await postPeer({ id, acp: { command: cmd[0], args: cmd.slice(1) } });
+  await postPeer({ id, acp: { command: cmd[0], args: cmd.slice(1) }, ...commonExtra });
   console.log(`added ${id}`);
 }
 
@@ -391,7 +419,9 @@ async function main(): Promise<void> {
   if (cmd === "allow") return cmdAllow(rest, true);
   if (cmd === "deny") return cmdAllow(rest, false);
   if (cmd === "revoke") return cmdRevoke(rest);
+  if (cmd === "bridge") return runBridge(rest);
   if (cmd === "wrap") return runWrap(rest);
+  if (cmd === "verify") return runVerify(rest);
   if (cmd === "add") return cmdAdd(rest);
   if (cmd === "remove" || cmd === "rm") return cmdRemove(rest);
   if (cmd === "mcp") return runMcpStdio(rest);

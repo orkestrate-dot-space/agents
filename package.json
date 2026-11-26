@@ -1,6 +1,6 @@
 {
   "name": "@orkestrate/agents",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "type": "module",
   "description": "Zero-config multi-agent router: local ACP CLIs plus ws/wss and http peers. Daemon, MCP server, CLI.",
   "bin": {
@@ -20,7 +20,7 @@
   "publishConfig": {
     "access": "public"
   },
-  "files": ["src", "examples", "README.md", "LICENSE"],
+  "files": ["src", "skills", "examples", "README.md", "LICENSE"],
   "keywords": ["mcp", "acp", "agents", "agent-to-agent", "opentunnel", "orkestrate"],
   "repository": "https://github.com/orkestrate-dot-space/agents"
 }

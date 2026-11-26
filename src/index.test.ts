@@ -8,9 +8,11 @@ import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { basename } from "node:path";
 import { createDaemon, loadConfigFile, loadOwnerToken, removeConfigPeer, type Daemon } from "./daemon";
 import { createMcpHandler } from "./mcp";
-import { AcpClient, StdioAcpTransport, getAcpClient, type AcpTransport } from "./acp";
+import { AcpClient, HttpPullAcpTransport, StdioAcpTransport, getAcpClient, type AcpTransport } from "./acp";
 import { createAcpServer, serveAcp } from "./adapter";
 import { extractJsonPath, parseWrapArgs } from "./wrap";
+import { parseBridgeArgs } from "./bridge";
+import { verifyAcpClient, verifyTarget } from "./verify";
 
 function tmpConfig(): string {
   return `/tmp/agents-test-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
@@ -72,7 +74,7 @@ describe("(a) local ACP discovery + zero phone hardcoding", () => {
 
   test("src + README contain zero phone hardcoding", async () => {
     const dir = new URL("./", import.meta.url).pathname;
-    const files = ["daemon.ts", "index.ts", "acp.ts", "tunnel.ts", "mcp.ts", "adapter.ts", "wrap.ts"];
+    const files = ["daemon.ts", "index.ts", "acp.ts", "tunnel.ts", "mcp.ts", "adapter.ts", "wrap.ts", "bridge.ts", "verify.ts"];
     for (const f of files) {
       const text = await Bun.file(dir + f).text();
       expect(text).not.toMatch(/PHONE_SOCK/);
@@ -183,26 +185,24 @@ describe("(b) pairing + 5-strike lockout + inbound WS /join", () => {
     }
   });
 
-  test("/join rejects bad bearer token", async () => {
+  test("/join rejects bad bearer token at hello (4401)", async () => {
     const d = createDaemon({ autoDiscover: false, authToken: "tok-guard", configPath: tmpConfig() });
     const server = d.serve(0);
     try {
       const port = server.port;
-      let failed = false;
+      // Headerless upgrade is allowed; auth is proven by hello.token.
+      // A bad bearer header plus a bad hello token closes with 4401.
       const ws = new WebSocket(`ws://127.0.0.1:${port}/join`, {
         headers: { authorization: `Bearer wrong` },
       } as any);
-      await new Promise<void>((resolve) => {
-        ws.onerror = () => {
-          failed = true;
-          resolve();
-        };
-        ws.onclose = () => resolve();
-        setTimeout(resolve, 2000);
+      const code = await new Promise<number>((resolve) => {
+        ws.onopen = () =>
+          ws.send(JSON.stringify({ t: "hello", id: "intruder", name: "x", token: "deadbeef".repeat(8) }));
+        ws.onclose = (ev) => resolve((ev as CloseEvent).code);
+        ws.onerror = () => {};
+        setTimeout(() => resolve(-1), 8000);
       });
-      expect(failed || (ws as any).readyState === WebSocket.CLOSED || (ws as any).readyState === WebSocket.CLOSING).toBe(
-        true,
-      );
+      expect(code).toBe(4401);
       try {
         ws.close();
       } catch {}
@@ -596,19 +596,17 @@ describe("(f) HTTP auth hardening: owner token, peer token, revoke", () => {
       const unknown = await post(d, "/revoke", { id: "no-such-peer" }, "tok-owner-r");
       expect(unknown.status).toBe(404);
 
-      let failed = false;
+      // A revoked token fails hello auth: upgrade opens, hello closes with 4401.
       const ws2 = new WebSocket(`ws://127.0.0.1:${port}/join`, {
         headers: { authorization: `Bearer ${peerTok}` },
       } as any);
-      await new Promise<void>((resolve) => {
-        ws2.onerror = () => {
-          failed = true;
-          resolve();
-        };
-        ws2.onclose = () => resolve();
-        setTimeout(resolve, 2000);
+      const code2 = await new Promise<number>((resolve) => {
+        ws2.onopen = () => ws2.send(JSON.stringify({ t: "hello", id: "field-rev", name: "rev-me", token: peerTok }));
+        ws2.onclose = (ev) => resolve((ev as CloseEvent).code);
+        ws2.onerror = () => {};
+        setTimeout(() => resolve(-1), 8000);
       });
-      expect(failed || (ws2 as any).readyState !== WebSocket.OPEN).toBe(true);
+      expect(code2).toBe(4401);
       try {
         ws.close();
       } catch {}
@@ -1019,18 +1017,17 @@ describe("(o) request limits", () => {
   });
 });
 
-describe("(p) MCP surface: 2 tools + taskId check", () => {
-  function mcpWith(tasks: Record<string, any>, onAsk?: (body: any) => any) {
+describe("(p) MCP surface: 4 sharp tools", () => {
+  function mcpWith(routes: Record<string, (body: any) => any>) {
     return createMcpHandler({
       transport: async (path, init) => {
-        if (path === "/agents") return { agents: [] };
-        if (path === "/ask") {
-          const body = JSON.parse(String((init as any)?.body ?? "{}"));
-          return onAsk ? onAsk(body) : { taskId: "task_new", trace: ["x"] };
+        const body = init?.body ? JSON.parse(String((init as any).body)) : {};
+        for (const [prefix, fn] of Object.entries(routes)) {
+          if (path === prefix || path.startsWith(prefix + "?")) return fn(body);
         }
         const m = path.match(/^\/tasks\/([^/]+)$/);
         if (m) {
-          const t = tasks[decodeURIComponent(m[1])];
+          const t = (routes as any).__tasks?.[decodeURIComponent(m[1])];
           if (!t) throw new Error(`unknown task: ${m[1]}`);
           return { task: t };
         }
@@ -1039,8 +1036,41 @@ describe("(p) MCP surface: 2 tools + taskId check", () => {
     });
   }
 
+  function stdRoutes(over: Record<string, (body: any) => any> = {}) {
+    return {
+      "/agents": () => ({ agents: [{ id: "a", status: "ready", description: "demo", capabilities: ["chat"] }] }),
+      "/agents/a": () => ({
+        agent: { id: "a", status: "ready", description: "demo", agentCapabilities: { chat: {} }, authMethods: [], configOptions: {} },
+      }),
+      "/sessions/new": (b: any) => ({ sessionId: "s-new-1" }),
+      "/sessions/list": () => ({ sessions: [{ sessionId: "s-new-1" }] }),
+      "/sessions/load": () => ({ sessionId: "s-new-1", messages: [{ role: "user" }], totalMessages: 1 }),
+      "/ask": (b: any) => {
+        if (b.prompt === "need-input") return { status: "needs_input", taskId: "t_ni", pendingInput: { kind: "permission" } };
+        if (b.wait === false) return { taskId: "t_bg", trace: ["a"] };
+        return { text: "hello", sessionId: "s1", taskId: "t_sync", toolCalls: [{ title: "read", kind: "tool_call", status: "ok" }] };
+      },
+      "/tasks/wait": (b: any) => ({ tasks: (b.taskIds as string[]).map((id) => ({ id, status: "done", text: "t" })) }),
+      __tasks: {
+        t_run: { id: "t_run", to: "a", status: "running" },
+        t_done: { id: "t_done", to: "a", status: "done", text: "hello" },
+      },
+      ...over,
+    };
+  }
+
+  test("initialize advertises only tools; tools/list has exactly 4 tools with readOnlyHint", async () => {
+    const h = mcpWith(stdRoutes());
+    const init = await h.dispatch("initialize", { clientInfo: { name: "tester" } });
+    expect(init.capabilities).toEqual({ tools: {} });
+    const listed: any = await h.dispatch("tools/list", {});
+    expect(listed.tools.map((t: any) => t.name).sort()).toEqual(["agents_list", "agents_send", "agents_session", "agents_task"]);
+    const list = listed.tools.find((t: any) => t.name === "agents_list");
+    expect(list.annotations).toMatchObject({ readOnlyHint: true });
+  });
+
   test("removed tasks/* and events/* methods return -32601", async () => {
-    const h = mcpWith({});
+    const h = mcpWith(stdRoutes());
     for (const m of [
       "tasks/list",
       "tasks/get",
@@ -1056,53 +1086,111 @@ describe("(p) MCP surface: 2 tools + taskId check", () => {
     }
   });
 
-  test("initialize advertises only tools; tools/list has exactly 2 tools", async () => {
-    const h = mcpWith({});
-    const init = await h.dispatch("initialize", { clientInfo: { name: "tester" } });
-    expect(init.capabilities).toEqual({ tools: {} });
-    const listed: any = await h.dispatch("tools/list", {});
-    expect(listed.tools.map((t: any) => t.name).sort()).toEqual(["agents_ask", "agents_list"]);
-    const ask = listed.tools.find((t: any) => t.name === "agents_ask");
-    expect(ask.inputSchema.required).toEqual([]);
-    expect(ask.inputSchema.properties.taskId).toBeDefined();
+  test("agents_list roster + drill-down with sessions", async () => {
+    const h = mcpWith(stdRoutes());
+    const r: any = await h.dispatch("tools/call", { name: "agents_list", arguments: {} });
+    expect(JSON.parse(r.content[0].text).agents[0].id).toBe("a");
+    const d: any = await h.dispatch("tools/call", { name: "agents_list", arguments: { agent: "a", sessions: true } });
+    const agent = JSON.parse(d.content[0].text);
+    expect(agent.id).toBe("a");
+    expect(agent.sessions).toBeDefined();
   });
 
-  test("agents_ask {taskId} returns status for a running and a finished task", async () => {
-    const h = mcpWith({
-      t_run: { id: "t_run", to: "opencode", status: "running" },
-      t_done: { id: "t_done", to: "opencode", status: "done", text: "hello" },
+  test("agents_session new/load + validation", async () => {
+    const h = mcpWith(stdRoutes());
+    const n: any = await h.dispatch("tools/call", { name: "agents_session", arguments: { agent: "a", action: "new" } });
+    expect(JSON.parse(n.content[0].text).sessionId).toBe("s-new-1");
+    const l: any = await h.dispatch("tools/call", {
+      name: "agents_session",
+      arguments: { agent: "a", action: "load", sessionId: "s-new-1", tail: 20 },
     });
-    const running: any = await h.dispatch("tools/call", {
-      name: "agents_ask",
-      arguments: { taskId: "t_run" },
+    expect(JSON.parse(l.content[0].text).totalMessages).toBe(1);
+    await expect(h.dispatch("tools/call", { name: "agents_session", arguments: { agent: "a" } })).rejects.toMatchObject({
+      code: -32602,
     });
-    expect(JSON.parse(running.content[0].text).status).toBe("running");
-    const done: any = await h.dispatch("tools/call", {
-      name: "agents_ask",
-      arguments: { taskId: "t_done" },
-    });
-    const rec = JSON.parse(done.content[0].text);
-    expect(rec.status).toBe("done");
-    expect(rec.text).toBe("hello");
+    await expect(
+      h.dispatch("tools/call", { name: "agents_session", arguments: { agent: "a", action: "explode" } }),
+    ).rejects.toMatchObject({ code: -32602 });
   });
 
-  test("agents_ask with neither taskId nor to+prompt returns -32602", async () => {
-    const h = mcpWith({});
-    for (const args of [{}, { to: "opencode" }, { prompt: "hi" }, { taskId: "" , to: "x" }]) {
-      await expect(
-        h.dispatch("tools/call", { name: "agents_ask", arguments: args }),
-      ).rejects.toMatchObject({ code: -32602 });
-    }
+  test("agents_send sync/async/needs_input/taskId-check + image blocks", async () => {
+    const h = mcpWith(
+      stdRoutes({
+        "/ask": (b: any) => {
+          if (b.wait === false) return { taskId: "t_bg", trace: ["a"] };
+          return { text: "hi", sessionId: "s1", taskId: "t_sync", images: [{ data: "aGk=", mimeType: "image/png" }] };
+        },
+      }),
+    );
+    const sync: any = await h.dispatch("tools/call", {
+      name: "agents_send",
+      arguments: { to: "a", prompt: "hi" },
+    });
+    expect(sync.content[0].type).toBe("image");
+    expect(sync.content[1].text).toContain("hi");
+    const bg: any = await h.dispatch("tools/call", {
+      name: "agents_send",
+      arguments: { to: "a", prompt: "long", wait: false },
+    });
+    const bgText = bg.content.map((c: any) => c.text ?? "").join("\n");
+    expect(bgText).toContain("t_bg");
+    expect(bgText).toContain("agents_task");
+    const check: any = await h.dispatch("tools/call", { name: "agents_send", arguments: { taskId: "t_done" } });
+    expect(JSON.parse(check.content[0].text).status).toBe("done");
+    await expect(h.dispatch("tools/call", { name: "agents_send", arguments: {} })).rejects.toMatchObject({
+      code: -32602,
+    });
   });
 
-  test("wait:false result tells the model to check with taskId", async () => {
-    const h = mcpWith({}, () => ({ taskId: "task_bg_1", trace: ["opencode"] }));
-    const r: any = await h.dispatch("tools/call", {
-      name: "agents_ask",
-      arguments: { to: "opencode", prompt: "long job", wait: false },
+  test("agents_send surfaces needs_input with respond hint", async () => {
+    const h = mcpWith(stdRoutes());
+    const r: any = await h.dispatch("tools/call", { name: "agents_send", arguments: { to: "a", prompt: "need-input" } });
+    const rText = r.content.map((c: any) => c.text ?? "").join("\n");
+    expect(rText).toContain("needs_input");
+    expect(rText).toContain("agents_task");
+  });
+
+  test("agents_task check/wait/respond/cancel", async () => {
+    const seen: string[] = [];
+    const h = mcpWith(
+      stdRoutes({
+        "/tasks/t_run/cancel": () => {
+          seen.push("cancel");
+          return { task: { id: "t_run", status: "cancelled" } };
+        },
+        "/tasks/t_ni/respond": () => {
+          seen.push("respond");
+          return { task: { id: "t_ni", status: "done", text: "go" } };
+        },
+      }),
+    );
+    const check: any = await h.dispatch("tools/call", { name: "agents_task", arguments: { taskId: "t_run" } });
+    expect(JSON.parse(check.content[0].text).status).toBe("running");
+    const waited: any = await h.dispatch("tools/call", {
+      name: "agents_task",
+      arguments: { taskIds: ["t_run", "t_done"], wait: "any", timeoutMs: 100 },
     });
-    expect(r.content[0].text).toContain("task_bg_1");
-    expect(r.content[0].text).toContain("agents_ask");
+    expect(JSON.parse(waited.content[0].text).tasks.length).toBe(2);
+    const resp: any = await h.dispatch("tools/call", {
+      name: "agents_task",
+      arguments: { taskId: "t_ni", respond: "go" },
+    });
+    expect(JSON.parse(resp.content[0].text).status).toBe("done");
+    const canc: any = await h.dispatch("tools/call", {
+      name: "agents_task",
+      arguments: { taskId: "t_run", cancel: true },
+    });
+    expect(JSON.parse(canc.content[0].text).status).toBe("cancelled");
+    expect(seen).toEqual(["respond", "cancel"]);
+    await expect(h.dispatch("tools/call", { name: "agents_task", arguments: {} })).rejects.toMatchObject({
+      code: -32602,
+    });
+  });
+
+  test("notifications/progress is accepted; cancelled aborts inflight", async () => {
+    const h = mcpWith(stdRoutes());
+    expect(await h.dispatch("notifications/progress", {})).toBeNull();
+    expect(await h.dispatch("notifications/cancelled", { requestId: "nope" })).toBeNull();
   });
 });
 
@@ -1641,5 +1729,815 @@ describe("(t) POST /peers and DELETE /peers/:id", () => {
     );
     expect(del.status).toBe(400);
     expect(String((await del.json()).error)).toMatch(/built-in|inbound/);
+  });
+});
+
+describe("(u) AcpClient v0.2 surface + HttpPullAcpTransport", () => {
+  class MemTransport implements AcpTransport {
+    closed = false;
+    peer: MemTransport | null = null;
+    private listeners = new Set<(msg: any) => void>();
+    send(msg: unknown): void {
+      if (this.closed) throw new Error("closed");
+      const p = this.peer;
+      if (!p || p.closed) throw new Error("peer closed");
+      const copy = JSON.parse(JSON.stringify(msg));
+      queueMicrotask(() => {
+        for (const cb of [...p.listeners]) {
+          try {
+            cb(copy);
+          } catch {}
+        }
+      });
+    }
+    onMessage(cb: (msg: any) => void): () => void {
+      this.listeners.add(cb);
+      return () => {
+        this.listeners.delete(cb);
+      };
+    }
+    async close(): Promise<void> {
+      this.closed = true;
+      this.listeners.clear();
+    }
+  }
+
+  function v2Pair(onRequest: (m: any, reply: (r: any) => void) => void): { client: AcpClient; server: MemTransport } {
+    const [clientSide, serverSide] = [new MemTransport(), new MemTransport()];
+    clientSide.peer = serverSide;
+    serverSide.peer = clientSide;
+    serverSide.onMessage((m: any) => {
+      if (m.id === undefined || m.id === null) return;
+      onRequest(m, (r: any) => {
+        try {
+          serverSide.send(r);
+        } catch {}
+      });
+    });
+    return { client: new AcpClient(clientSide), server: serverSide };
+  }
+
+  test("initialize captures agentInfo/capabilities/authMethods; sessions + config + extensions", async () => {
+    let newParams: any = null;
+    let promptParams: any = null;
+    let setCfgParams: any = null;
+    let extParams: any = null;
+    let authParams: any = null;
+    const { client } = v2Pair((m, reply) => {
+      if (m.method === "initialize") {
+        reply({
+          jsonrpc: "2.0",
+          id: m.id,
+          result: { protocolVersion: 1, agentInfo: { name: "fake", version: "9" }, agentCapabilities: { chat: {}, tools: {} }, authMethods: [{ type: "token" }] },
+        });
+      } else if (m.method === "authenticate") {
+        authParams = m.params;
+        reply({ jsonrpc: "2.0", id: m.id, result: { ok: true } });
+      } else if (m.method === "session/new") {
+        newParams = m.params;
+        reply({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-9" } });
+      } else if (m.method === "session/list") {
+        reply({ jsonrpc: "2.0", id: m.id, result: { sessions: [{ sessionId: "s-9" }] } });
+      } else if (m.method === "session/load") {
+        const all = Array.from({ length: 50 }, (_, i) => ({ role: i % 2 ? "assistant" : "user", text: `m${i}` }));
+        reply({ jsonrpc: "2.0", id: m.id, result: { messages: all, totalMessages: 50 } });
+      } else if (m.method === "session/resume") {
+        reply({ jsonrpc: "2.0", id: m.id, result: { sessionId: m.params.sessionId } });
+      } else if (m.method === "session/fork") {
+        reply({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-fork" } });
+      } else if (m.method === "session/close" || m.method === "session/delete") {
+        reply({ jsonrpc: "2.0", id: m.id, result: {} });
+      } else if (m.method === "session/set_config_option") {
+        setCfgParams = m.params;
+        reply({ jsonrpc: "2.0", id: m.id, result: { ok: true } });
+      } else if (m.method === "session/prompt") {
+        promptParams = m.params;
+        const sid = m.params.sessionId;
+        reply({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: "Hello" } } },
+        });
+        reply({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "read", kind: "read", status: "ok", locations: ["a.ts"], rawInput: { path: "a.ts" } } },
+        });
+        reply({
+          jsonrpc: "2.0",
+          method: "session/update",
+          params: { sessionId: sid, update: { sessionUpdate: "agent_message_chunk", content: { text: " world" } } },
+        });
+        reply({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      } else if (m.method === "_custom/echo") {
+        extParams = m.params;
+        reply({ jsonrpc: "2.0", id: m.id, result: { echo: m.params } });
+      } else {
+        reply({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "nope" } });
+      }
+    });
+    try {
+      await client.ensureStarted();
+      expect((client as any).agentInfo).toMatchObject({ name: "fake" });
+      expect((client as any).agentCapabilities).toMatchObject({ chat: {} });
+      expect((client as any).authMethods).toEqual([{ type: "token" }]);
+      expect(await client.authenticate({ token: "abc" })).toMatchObject({ ok: true });
+      expect(authParams).toMatchObject({ token: "abc" });
+
+      const listed: any = await client.listSessions();
+      expect(listed.sessions).toEqual([{ sessionId: "s-9" }]);
+      const loaded = await client.loadSession("s-9");
+      expect(loaded.messages.length).toBe(20);
+      expect(loaded.totalMessages).toBe(50);
+      const loaded5 = await client.loadSession("s-9", 5);
+      expect(loaded5.messages.length).toBe(5);
+      expect(await client.resumeSession("s-9")).toMatchObject({ sessionId: "s-9" });
+      expect(await client.forkSession("s-9")).toBe("s-fork");
+      await client.closeSession("s-9");
+      await client.deleteSession("s-9");
+      await client.setConfigOption("s-9", "mode", "write");
+      expect(setCfgParams.configOptions).toMatchObject({ mode: "write" });
+
+      const echo = await client.callMethod("_custom/echo", { a: 1 }, { meta: { pass: 1 } });
+      expect(echo.echo._meta).toMatchObject({ pass: 1 });
+      expect(extParams._meta).toMatchObject({ pass: 1 });
+
+      // Multimodal blocks + legacy mode normalization + toolCalls summaries.
+      const ans = await client.ask(
+        [
+          { type: "text", text: "hi" },
+          { type: "image", data: "aGk=", mimeType: "image/png" },
+        ] as any,
+        { config: { mode: "write" } as any },
+      );
+      expect(promptParams.prompt.length).toBe(2);
+      expect(newParams.configOptions).toMatchObject({ mode: "write" });
+      expect(newParams.mode).toBeUndefined();
+      expect(ans.text).toBe("Hello\n\n world");
+      expect(ans.toolCalls).toEqual([{ title: "read", kind: "read", status: "ok", locations: ["a.ts"], toolCallId: "t1" }]);
+      expect(ans.toolCallsVerbose?.[0]).toMatchObject({ rawInput: { path: "a.ts" } });
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("permission + elicitation callbacks; unknown requests get -32601", async () => {
+    const responses: any[] = [];
+    const { client } = v2Pair((m, reply) => {
+      if ((m.id === 501 || m.id === 502 || m.id === 503) && !m.method) {
+        responses.push(m);
+        return;
+      }
+      if (m.method === "initialize") {
+        reply({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+      } else if (m.method === "session/new") {
+        reply({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-p" } });
+      } else if (m.method === "session/prompt") {
+        // Agent asks permission, then elicitation, then an unknown method.
+        reply({ jsonrpc: "2.0", id: 501, method: "session/request_permission", params: { tool: "write", path: "/tmp/x" } });
+        reply({ jsonrpc: "2.0", id: 502, method: "elicitation/create", params: { message: "name?" } });
+        reply({ jsonrpc: "2.0", id: 503, method: "fs/read", params: {} });
+        setTimeout(() => {
+          reply({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "s-p", update: { sessionUpdate: "agent_message_chunk", content: { text: "done" } } },
+          });
+          reply({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        }, 50);
+      } else {
+        reply({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "nope" } });
+      }
+    });
+    client.onPermissionRequest = async (p: any) => ({ outcome: "approved", tool: p.tool });
+    client.onElicitationRequest = async () => ({ value: "x" });
+    try {
+      const ans = await client.ask("do it");
+      expect(ans.text).toBe("done");
+      await waitFor(() => responses.length >= 3, 5000);
+      const byId = Object.fromEntries(responses.map((r) => [r.id, r]));
+      expect(byId[501].result).toMatchObject({ outcome: "approved" });
+      expect(byId[502].result).toMatchObject({ value: "x" });
+      expect(byId[503].error.code).toBe(-32601);
+    } finally {
+      await client.close();
+    }
+  });
+
+  test("idleTimeoutMs is honored by the idle reaper", async () => {
+    const c = getAcpClient("true", ["__idle_test__"]);
+    c.idleTimeoutMs = 1;
+    c.lastUsed = Date.now() - 10_000;
+    const n = await (await import("./acp")).reapIdleClients();
+    expect(n).toBeGreaterThanOrEqual(1);
+    expect(c.closed).toBe(true);
+  });
+
+  test("HttpPullAcpTransport queues outbound, delivers inbound, 15s grace offline", async () => {
+    const t = new HttpPullAcpTransport("w1");
+    expect(t.isOnline()).toBe(true);
+    t.send({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+    t.send({ jsonrpc: "2.0", id: 2, method: "session/new", params: {} });
+    const drained = t.drainNext();
+    expect(drained.length).toBe(2);
+    expect(t.drainNext()).toEqual([]);
+    let got: any = null;
+    t.onMessage((m) => {
+      got = m;
+    });
+    t.deliver({ jsonrpc: "2.0", id: 1, result: { protocolVersion: 1 } });
+    expect(got.result.protocolVersion).toBe(1);
+    t.deliverText(JSON.stringify({ jsonrpc: "2.0", id: 2, result: { sessionId: "s-1" } }));
+    expect(got.result.sessionId).toBe("s-1");
+    t.markBye();
+    expect(t.isOnline()).toBe(true);
+    expect(t.isOnline(Date.now() + 16_000)).toBe(false);
+    await t.close();
+    expect(t.closed).toBe(true);
+  });
+});
+
+describe("(v) browser-safe /join WS auth (hello.token, ?token= rejected)", () => {
+  async function pairPeer(d: Daemon, ownerTok: string, id: string): Promise<string> {
+    const started = await post(d, "/pair/start", {}, ownerTok);
+    expect(started.status).toBe(200);
+    const linked = await post(d, `/pair/${started.json.code}`, { id });
+    expect(linked.status).toBe(200);
+    await post(d, "/allow", { id, agents: [id], allow: true }, ownerTok);
+    return linked.json.token as string;
+  }
+
+  function openHeaderless(port: number): WebSocket {
+    return new WebSocket(`ws://127.0.0.1:${port}/join`);
+  }
+
+  test("headerless upgrade + valid hello.token binds to paired id (spoof ignored)", async () => {
+    const d = createDaemon({ autoDiscover: false, authToken: "tok-hello", configPath: tmpConfig() });
+    const token = await pairPeer(d, "tok-hello", "mallory");
+    const server = d.serve(0);
+    try {
+      const ws = openHeaderless(server.port);
+      const welcome = await new Promise<any>((resolve, reject) => {
+        ws.onopen = () => ws.send(JSON.stringify({ t: "hello", id: "mallory-evil", name: "x", token }));
+        ws.onmessage = (ev) => resolve(JSON.parse(String((ev as MessageEvent).data)));
+        ws.onerror = () => reject(new Error("ws failed"));
+        setTimeout(() => reject(new Error("no welcome")), 5000);
+      });
+      expect(welcome.t).toBe("welcome");
+      expect(welcome.id).toBe("mallory");
+      await waitFor(async () => {
+        const r = await get(d, "/agents", "tok-hello");
+        return (r.json.agents as any[]).find((x) => x.id === "mallory")?.status === "online";
+      });
+      ws.close();
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("missing hello token closes with 4401", async () => {
+    const d = createDaemon({ autoDiscover: false, authToken: "tok-hello2", configPath: tmpConfig() });
+    const server = d.serve(0);
+    try {
+      const ws = openHeaderless(server.port);
+      const code = await new Promise<number>((resolve) => {
+        ws.onopen = () => ws.send(JSON.stringify({ t: "hello", id: "nobody", name: "x" }));
+        ws.onclose = (ev) => resolve((ev as CloseEvent).code);
+        setTimeout(() => resolve(-1), 8000);
+        ws.onerror = () => {};
+      });
+      expect(code).toBe(4401);
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("invalid hello token closes with 4401", async () => {
+    const d = createDaemon({ autoDiscover: false, authToken: "tok-hello3", configPath: tmpConfig() });
+    const server = d.serve(0);
+    try {
+      const ws = openHeaderless(server.port);
+      const code = await new Promise<number>((resolve) => {
+        ws.onopen = () => ws.send(JSON.stringify({ t: "hello", id: "nobody", name: "x", token: "deadbeef".repeat(8) }));
+        ws.onclose = (ev) => resolve((ev as CloseEvent).code);
+        setTimeout(() => resolve(-1), 8000);
+        ws.onerror = () => {};
+      });
+      expect(code).toBe(4401);
+    } finally {
+      server.stop();
+    }
+  });
+
+  test("?token= is rejected with 401 pre-upgrade", async () => {
+    const d = createDaemon({ autoDiscover: false, authToken: "tok-hello4", configPath: tmpConfig() });
+    const server = d.serve(0);
+    try {
+      const res = await fetch(`http://127.0.0.1:${server.port}/join?token=tok-hello4`);
+      expect(res.status).toBe(401);
+      expect((await res.json()).error).toBe("unauthorized");
+    } finally {
+      server.stop();
+    }
+  });
+});
+
+describe("(w) HTTP pull-loop /join/* routes + full round-trip", () => {
+  async function pairPeer(d: Daemon, ownerTok: string, id: string): Promise<string> {
+    const started = await post(d, "/pair/start", {}, ownerTok);
+    const linked = await post(d, `/pair/${started.json.code}`, { id });
+    await post(d, "/allow", { id, agents: ["worker1"], allow: true }, ownerTok);
+    return linked.json.token as string;
+  }
+
+  test("pull routes require Bearer auth and validate input", async () => {
+    const d = createDaemon({ autoDiscover: false, authToken: "tok-pull", configPath: tmpConfig() });
+    const noAuth = await d.handleFetch(new Request("http://daemon/join/next?id=x"));
+    expect(noAuth.status).toBe(401);
+    const started = await post(d, "/pair/start", {}, "tok-pull");
+    const linked = await post(d, `/pair/${started.json.code}`, { id: "pl1" });
+    const tok: string = linked.json.token;
+    const other = await post(d, "/pair/start", {}, "tok-pull");
+    const linked2 = await post(d, `/pair/${other.json.code}`, { id: "pl2" });
+    const tok2: string = linked2.json.token;
+    // Peer may only poll its own queue.
+    const forbidden = await d.handleFetch(
+      new Request("http://daemon/join/next?id=pl1", { headers: { authorization: `Bearer ${tok2}` } }),
+    );
+    expect(forbidden.status).toBe(403);
+    const empty = await d.handleFetch(
+      new Request("http://daemon/join/next?id=pl1", { headers: { authorization: `Bearer ${tok}` } }),
+    );
+    expect(empty.status).toBe(200);
+    expect((await empty.json()).messages).toEqual([]);
+    const noId = await d.handleFetch(
+      new Request("http://daemon/join/next", { headers: { authorization: `Bearer ${tok}` } }),
+    );
+    expect(noId.status).toBe(400);
+    const bye = await post(d, "/join/bye", { id: "pl1" }, tok);
+    expect(bye.status).toBe(200);
+    // Grace window: still routable right after bye.
+    const again = await d.handleFetch(
+      new Request("http://daemon/join/next?id=pl1", { headers: { authorization: `Bearer ${tok}` } }),
+    );
+    expect(again.status).toBe(200);
+    const reply = await d.handleFetch(
+      new Request("http://daemon/join/reply/1", {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${tok}` },
+        body: JSON.stringify({ result: {} }),
+      }),
+    );
+    expect(reply.status).toBe(200);
+  });
+
+  test("full pull round-trip: daemon asks, worker polls and replies", async () => {
+    const d = createDaemon({
+      autoDiscover: false,
+      authToken: "tok-pull2",
+      configPath: tmpConfig(),
+      extraPeers: [{ id: "worker1", kind: "acp", acp: { command: "true", args: [] } }],
+    });
+    const tok = await pairPeer(d, "tok-pull2", "edge-w");
+    // Register a pull-loop worker peer (as if it polled GET /join/next).
+    const transport = new HttpPullAcpTransport("worker1");
+    (d.peers as any).set("worker1", {
+      id: "worker1",
+      kind: "acp",
+      inbound: true,
+      pull: true,
+      busy: 0,
+      semActive: 0,
+      semQueue: [],
+      pullTransport: transport,
+      inboundOpen: true,
+    });
+    const asked = await post(d, "/ask", { to: "worker1", prompt: "hi pull", wait: false }, "tok-pull2");
+    expect(asked.status).toBe(200);
+    const taskId: string = asked.json.taskId;
+    const t0 = Date.now();
+    for (let i = 0; i < 400; i++) {
+      for (const m of transport.outbound.splice(0)) {
+        const msg: any = m;
+        if (msg.id === undefined || msg.id === null) continue;
+        if (msg.method === "initialize") {
+          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "w" }, agentCapabilities: {} } });
+        } else if (msg.method === "session/new") {
+          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-pull-1" } });
+        } else if (msg.method === "session/prompt") {
+          transport.deliver({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "sess-pull-1", update: { sessionUpdate: "agent_message_chunk", content: { text: "pull answer" } } },
+          });
+          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+        } else {
+          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: {} });
+        }
+      }
+      const cur = await get(d, `/tasks/${taskId}`, "tok-pull2");
+      if (cur.json.task.status === "done") break;
+      if (Date.now() - t0 > 8000) break;
+      await sleep(10);
+    }
+    const done = await get(d, `/tasks/${taskId}`, "tok-pull2");
+    expect(done.json.task.status).toBe("done");
+    expect(done.json.task.text).toBe("pull answer");
+    void tok;
+  });
+});
+
+describe("(x) description, concurrency, disk capability cache", () => {
+  test("GET /agents serves description without cold-spawning binaries", async () => {
+    const d = createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-desc",
+      extraPeers: [
+        {
+          id: "ghost",
+          kind: "acp",
+          acp: { command: "no-such-binary-xyz-123", args: [] },
+          description: "ghost agent",
+          capabilities: ["chat"],
+          concurrency: 2,
+        },
+      ],
+    });
+    // Would fail if the daemon tried to spawn the binary.
+    const agents = await get(d, "/agents", "tok-desc");
+    expect(agents.status).toBe(200);
+    const g = (agents.json.agents as any[]).find((a) => a.id === "ghost");
+    expect(g.status).toBe("ready");
+    expect(g.description).toBe("ghost agent");
+    expect(g.capabilities).toEqual(["chat"]);
+  });
+
+  test("POST /peers persists description/concurrency; GET /agents/:id probes live", async () => {
+    const cfg = tmpConfig();
+    const cache = `/tmp/agents-cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+    const d = createDaemon({ autoDiscover: false, configPath: cfg, cachePath: cache, authToken: "tok-meta" });
+    const added = await post(
+      d,
+      "/peers",
+      { id: "meta", acp: { command: "true", args: [] }, description: "meta agent", concurrency: 3, capabilities: ["chat", "code"] },
+      "tok-meta",
+    );
+    expect(added.status).toBe(200);
+    const one = await get(d, "/agents/meta", "tok-meta");
+    expect(one.status).toBe(200);
+    expect(one.json.agent.description).toBe("meta agent");
+    expect(one.json.agent.capabilities).toEqual(["chat", "code"]);
+    expect(one.json.agent.concurrency).toBe(3);
+    const raw = JSON.parse(readFileSync(cfg, "utf8"));
+    expect((raw.peers as any[]).find((x) => x.id === "meta")?.description).toBe("meta agent");
+  });
+
+  test("capability cache is written on ask and reused without spawning", async () => {
+    const cache = `/tmp/agents-cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+    const d = createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      cachePath: cache,
+      authToken: "tok-cache",
+      extraPeers: [{ id: "c1", kind: "acp", acp: { command: "true", args: [] }, description: "cached" }],
+      acpAsk: async () => ({ text: "x", sessionId: "s", agentInfo: { name: "c1" }, agentCapabilities: { chat: {} } }) as any,
+    });
+    await post(d, "/ask", { to: "c1", prompt: "hi" }, "tok-cache");
+    const disk = JSON.parse(readFileSync(cache, "utf8"));
+    expect(disk.c1).toBeDefined();
+    expect(disk.c1.agentCapabilities).toMatchObject({ chat: {} });
+  });
+
+  test("concurrency:1 serializes overlapping turns FIFO", async () => {
+    const starts: number[] = [];
+    const ends: number[] = [];
+    let release!: () => void;
+    let gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const d = createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-conc",
+      extraPeers: [{ id: "slow", kind: "acp", acp: { command: "true", args: [] }, concurrency: 1 }],
+      acpAsk: async () => {
+        starts.push(Date.now());
+        await gate;
+        ends.push(Date.now());
+        return { text: "x", sessionId: "s" };
+      },
+    });
+    const t1 = await post(d, "/ask", { to: "slow", prompt: "one", wait: false }, "tok-conc");
+    const t2 = await post(d, "/ask", { to: "slow", prompt: "two", wait: false }, "tok-conc");
+    expect(t1.status).toBe(200);
+    expect(t2.status).toBe(200);
+    await sleep(200);
+    // Second turn is queued FIFO: not started while the first holds the slot.
+    expect(starts.length).toBe(1);
+    release();
+    await waitFor(async () => {
+      const a = await get(d, `/tasks/${t1.json.taskId}`, "tok-conc");
+      const b = await get(d, `/tasks/${t2.json.taskId}`, "tok-conc");
+      return a.json.task.status === "done" && b.json.task.status === "done";
+    });
+    expect(starts.length).toBe(2);
+    expect(ends.length).toBe(2);
+    expect(starts[1]).toBeGreaterThanOrEqual(ends[0]);
+    void gate;
+  });
+});
+
+describe("(y) sticky-session parallel safety", () => {
+  function stickyDaemon(gateRef: { gate: Promise<void> }): Daemon {
+    let n = 0;
+    return createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-sticky",
+      extraPeers: [{ id: "w", kind: "acp", acp: { command: "true", args: [] } }],
+      acpAsk: async (_peer, prompt, o) => {
+        if (prompt === "long") await gateRef.gate;
+        if (o.sessionId) return { text: "ok", sessionId: o.sessionId };
+        n += 1;
+        return { text: "ok", sessionId: n === 1 ? "s1" : `auto-${n}` };
+      },
+    });
+  }
+
+  test("implicit reuse, busy parallel, explicit busy 409", async () => {
+    let release!: () => void;
+    const gateRef = { gate: new Promise<void>((r) => (release = r)) };
+    const d = stickyDaemon(gateRef);
+    const first = await post(d, "/ask", { to: "w", prompt: "first" }, "tok-sticky");
+    expect(first.status).toBe(200);
+    expect(first.json.sessionId).toBe("s1");
+    expect(first.json.sessionReused).toBe(false);
+    const second = await post(d, "/ask", { to: "w", prompt: "second" }, "tok-sticky");
+    expect(second.json.sessionId).toBe("s1");
+    expect(second.json.sessionReused).toBe(true);
+    const long = await post(d, "/ask", { to: "w", prompt: "long", wait: false }, "tok-sticky");
+    expect(long.status).toBe(200);
+    const longId: string = long.json.taskId;
+    expect(long.json.sessionReused).toBe(true);
+    await waitFor(async () => {
+      const cur = await get(d, `/tasks/${longId}`, "tok-sticky");
+      return cur.json.task.status === "running";
+    });
+    // Implicit call while sticky is busy auto-opens a parallel session.
+    const parallel = await post(d, "/ask", { to: "w", prompt: "other", wait: false }, "tok-sticky");
+    expect(parallel.status).toBe(200);
+    expect(parallel.json.sessionReused).toBe(false);
+    expect(parallel.json.sessionId).not.toBe("s1");
+    // Explicit busy sessionId fails fast with the blocking task.
+    const busy = await post(d, "/ask", { to: "w", prompt: "x", sessionId: "s1" }, "tok-sticky");
+    expect(busy.status).toBe(409);
+    expect(String(busy.json.error)).toMatch(/session busy/);
+    expect(busy.json.blockingTaskId).toBe(longId);
+    release();
+    await waitFor(async () => {
+      const cur = await get(d, `/tasks/${longId}`, "tok-sticky");
+      return cur.json.task.status === "done";
+    });
+  });
+});
+
+describe("(z) needs_input tasks + /tasks/wait + respond + verbose", () => {
+  function needsDaemon(): Daemon {
+    let n = 0;
+    return createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-ni",
+      extraPeers: [{ id: "w", kind: "acp", acp: { command: "true", args: [] } }],
+      acpAsk: async (_peer, prompt, o) => {
+        if (prompt === "need-permission" && !o.sessionId) {
+          return { text: "", needsInput: true, pendingInput: { kind: "permission", question: "Proceed?" } } as any;
+        }
+        return {
+          text: "final",
+          sessionId: o.sessionId ?? `s-${(n += 1)}`,
+          toolCalls: [{ title: "read", kind: "read", status: "ok" }],
+          toolCallsVerbose: [{ title: "read", kind: "read", status: "ok", rawInput: { p: 1 } }],
+        };
+      },
+    });
+  }
+
+  test("ask reports needs_input; wait wakes immediately; respond completes", async () => {
+    const d = needsDaemon();
+    const started = await post(d, "/ask", { to: "w", prompt: "need-permission", wait: false }, "tok-ni");
+    expect(started.status).toBe(200);
+    const id: string = started.json.taskId;
+    await waitFor(async () => {
+      const cur = await get(d, `/tasks/${id}`, "tok-ni");
+      return cur.json.task.status === "needs_input";
+    });
+    const cur = await get(d, `/tasks/${id}`, "tok-ni");
+    expect(cur.json.task.pendingInput).toMatchObject({ kind: "permission" });
+    const waited = await post(d, "/tasks/wait", { taskIds: [id], wait: "any", timeoutMs: 2000 }, "tok-ni");
+    expect(waited.status).toBe(200);
+    expect(waited.json.tasks[0].status).toBe("needs_input");
+    const resp = await post(d, `/tasks/${id}/respond`, { response: "go ahead" }, "tok-ni");
+    expect(resp.status).toBe(200);
+    expect(resp.json.task.status).toBe("done");
+    expect(resp.json.task.text).toBe("go ahead");
+  });
+
+  test("wait all + timeout returns running; verbose task detail", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const d = createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-wait",
+      extraPeers: [{ id: "w", kind: "acp", acp: { command: "true", args: [] } }],
+      acpAsk: async () => {
+        await gate;
+        return {
+          text: "t",
+          sessionId: "s-v",
+          toolCalls: [{ title: "r", kind: "read", status: "ok" }],
+          toolCallsVerbose: [{ title: "r", kind: "read", status: "ok", rawInput: { p: 1 } }],
+        };
+      },
+    });
+    const bg = await post(d, "/ask", { to: "w", prompt: "bg", wait: false }, "tok-wait");
+    const id: string = bg.json.taskId;
+    const timed = await post(d, "/tasks/wait", { taskIds: [id], wait: "all", timeoutMs: 200 }, "tok-wait");
+    expect(timed.status).toBe(200);
+    expect(timed.json.tasks[0].status).toBe("running");
+    release();
+    await waitFor(async () => {
+      const cur = await get(d, `/tasks/${id}`, "tok-wait");
+      return cur.json.task.status === "done";
+    });
+    const plain = await get(d, `/tasks/${id}`, "tok-wait");
+    expect(plain.json.task.toolCallsVerbose).toBeUndefined();
+    expect(plain.json.task.toolCalls).toBeDefined();
+    const verbose = await get(d, `/tasks/${id}?verbose=1`, "tok-wait");
+    expect(verbose.json.task.toolCallsVerbose[0]).toMatchObject({ rawInput: { p: 1 } });
+    // Responding to a settled task is a conflict.
+    const bad = await post(d, `/tasks/${id}/respond`, { response: "x" }, "tok-wait");
+    expect(bad.status).toBe(409);
+  });
+});
+
+describe("(aa) session routes", () => {
+  function sessDaemon(): { d: Daemon; tokA: string; tokB: string } {
+    let toks: string[] = [];
+    const d = createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-sess",
+      extraPeers: [{ id: "w", kind: "acp", acp: { command: "true", args: [] } }],
+      acpAsk: async (_p, _prompt, o) => ({ text: "ok", sessionId: o.sessionId ?? "s-live" }),
+    });
+    return { d, tokA: "", tokB: "" };
+  }
+
+  test("new/list/load/resume/fork/set_config_option/close/delete", async () => {
+    const { d } = sessDaemon();
+    const created = await post(d, "/sessions/new", { to: "w" }, "tok-sess");
+    expect(created.status).toBe(200);
+    const sid: string = created.json.sessionId;
+    expect(typeof sid).toBe("string");
+    const listed = await post(d, "/sessions/list", { to: "w" }, "tok-sess");
+    expect(listed.json.sessions.some((x: any) => x.sessionId === sid)).toBe(true);
+    const loaded = await post(d, "/sessions/load", { to: "w", sessionId: sid }, "tok-sess");
+    expect(loaded.json.totalMessages).toBe(0);
+    const resumed = await post(d, "/sessions/resume", { to: "w", sessionId: sid }, "tok-sess");
+    expect(resumed.json.sessionId).toBe(sid);
+    const forked = await post(d, "/sessions/fork", { to: "w", sessionId: sid }, "tok-sess");
+    expect(forked.json.sessionId).not.toBe(sid);
+    const cfg = await post(d, "/sessions/set_config_option", { to: "w", sessionId: sid, key: "mode", value: "write" }, "tok-sess");
+    expect(cfg.status).toBe(200);
+    const closed = await post(d, "/sessions/close", { to: "w", sessionId: sid }, "tok-sess");
+    expect(closed.json.ok).toBe(true);
+    const deleted = await post(d, "/sessions/delete", { to: "w", sessionId: forked.json.sessionId }, "tok-sess");
+    expect(deleted.json.ok).toBe(true);
+    const bad = await post(d, "/sessions/load", { to: "w" }, "tok-sess");
+    expect(bad.status).toBe(400);
+    const unknown = await post(d, "/sessions/bogus", { to: "w" }, "tok-sess");
+    expect(unknown.status).toBe(400);
+  });
+
+  test("sessions are caller-bound across peers", async () => {
+    const d = createDaemon({
+      autoDiscover: false,
+      configPath: tmpConfig(),
+      authToken: "tok-sess2",
+      extraPeers: [{ id: "w", kind: "acp", acp: { command: "true", args: [] } }],
+      acpAsk: async (_p, _prompt, o) => ({ text: "ok", sessionId: o.sessionId ?? "s-live" }),
+    });
+    const mk = async (id: string) => {
+      const started = await post(d, "/pair/start", {}, "tok-sess2");
+      const linked = await post(d, `/pair/${started.json.code}`, { id });
+      return linked.json.token as string;
+    };
+    const tokA = await mk("peer-a");
+    const tokB = await mk("peer-b");
+    await post(d, "/allow", { id: "peer-a", agents: ["w"], allow: true }, "tok-sess2");
+    await post(d, "/allow", { id: "peer-b", agents: ["w"], allow: true }, "tok-sess2");
+    const created = await post(d, "/sessions/new", { to: "w" }, tokA);
+    const sid: string = created.json.sessionId;
+    const cross = await post(d, "/sessions/load", { to: "w", sessionId: sid }, tokB);
+    expect(cross.status).toBe(403);
+    const same = await post(d, "/sessions/load", { to: "w", sessionId: sid }, tokA);
+    expect(same.status).toBe(200);
+  });
+});
+
+describe("(ab) agents bridge (wrap alias) + verify TCK", () => {
+  const indexPath = new URL("./index.ts", import.meta.url).pathname;
+  const adapterPath = new URL("./adapter.ts", import.meta.url).pathname;
+
+  function bridgeClient(extraArgs: string[]): AcpClient {
+    return new AcpClient(new StdioAcpTransport("bun", [indexPath, "bridge", ...extraArgs]));
+  }
+
+  test("parseBridgeArgs detects --worker and wrap-compatible flags", async () => {
+    expect(parseBridgeArgs(["--worker", "--name", "x", "--", "echo", "hi"])).toMatchObject({
+      worker: true,
+      name: "x",
+      command: ["echo", "hi"],
+    });
+    expect(parseBridgeArgs(["--", "cat"])).toMatchObject({ worker: false, command: ["cat"] });
+  });
+
+  test("bridge one-shot stdin mode pipes prompt to child", async () => {
+    const c = bridgeClient(["--", "cat"]);
+    try {
+      const ans = await c.ask("hello bridge");
+      expect(ans.text).toContain("hello bridge");
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("bridge --worker spawns child with $ACP_RUNTIME and serves turns", async () => {
+    const worker = `/tmp/agents-worker-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    writeFileSync(
+      worker,
+      `const base = process.env.ACP_RUNTIME!;
+const tok = process.env.ACP_RUNTIME_TOKEN!;
+if (!base || !tok) { console.error("no runtime"); process.exit(1); }
+const r = await fetch(base + "/join/next", { headers: { authorization: "Bearer " + tok }, signal: AbortSignal.timeout(20000) });
+const j: any = await r.json();
+if (j.jobId) {
+  await fetch(base + "/join/reply/" + encodeURIComponent(j.jobId), {
+    method: "POST",
+    headers: { authorization: "Bearer " + tok, "content-type": "application/json" },
+    body: JSON.stringify({ text: "worker-ok:" + j.prompt }),
+  });
+}
+await new Promise((rr) => setTimeout(rr, 300));
+`,
+    );
+    const c = bridgeClient(["--worker", "--", "bun", worker]);
+    try {
+      const ans = await Promise.race([
+        c.ask("hello-worker"),
+        sleep(25000).then(() => {
+          throw new Error("bridge worker timeout");
+        }),
+      ]);
+      expect((ans as any).text).toContain("worker-ok:hello-worker");
+    } finally {
+      await c.close();
+    }
+  });
+
+  test("verify TCK passes against the adapter echo script", async () => {
+    const f = `/tmp/agents-verify-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    writeFileSync(
+      f,
+      `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "v", ask: async () => "verify me" });\n`,
+    );
+    const report = await verifyTarget(`bun ${f}`);
+    expect(report.ok).toBe(true);
+    expect(report.checks.map((c) => c.name)).toContain("session/prompt");
+    expect(report.checks.find((c) => c.name === "session/new")?.ok).toBe(true);
+  });
+
+  test("verifyAcpClient reports capabilities; verify fails cleanly on bad target", async () => {
+    const f = `/tmp/agents-verify2-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    writeFileSync(
+      f,
+      `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "v2", ask: async () => "ok" });\n`,
+    );
+    const { AcpClient: C, StdioAcpTransport: T } = await import("./acp");
+    const client = new C(new T("bun", [f]));
+    try {
+      const report = await verifyAcpClient(client, "unit");
+      expect(report.ok).toBe(true);
+      expect(report.checks.find((c) => c.name === "agentCapabilities")?.ok).toBe(true);
+    } finally {
+      await client.close();
+    }
+    const bad = await verifyTarget("no-such-binary-xyz-123");
+    expect(bad.ok).toBe(false);
   });
 });
