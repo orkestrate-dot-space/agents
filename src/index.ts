@@ -6,8 +6,11 @@ import {
   DAEMON_PORT,
   createDaemon,
   daemonBase,
+  daemonHealthy,
+  defaultCachePath,
   defaultConfigPath,
   ensureDaemon,
+  loadConfigFile,
   loadOwnerToken,
   persistConfigPeer,
 } from "./daemon";
@@ -17,6 +20,10 @@ import { maybeExpose } from "./tunnel";
 import { runWrap } from "./wrap";
 import { runBridge } from "./bridge";
 import { runVerify } from "./verify";
+import { runMechanic } from "@orkestrate/tenon";
+import type { PartDef, TenonRuntime } from "@orkestrate/tenon";
+import { APP_NAME, agentsLockFile, bootAgentsRuntime, isRepoTrusted, userPartsDir } from "./tenon";
+import type { HostApi, TunnelApi } from "./tenon";
 import pkg from "../package.json";
 
 const VERSION = (pkg as any)?.version ?? "0.2.0";
@@ -45,6 +52,12 @@ const USAGE = `agents ${VERSION} — zero-config multi-agent router (pure ACP + 
   agents remove <id> | agents rm <id>      remove a custom peer (owner only)
   agents mcp [--as <caller-id>]            stdio MCP server (4 tools)
   agents serve [--port <n>] [--expose]     run the daemon (auto-started otherwise)
+  agents inspect [--json]                tenon slots (live daemon, else local runtime)
+  agents eject <slot|part> [--out <f>] [--force]
+  agents swap <slot|part> --with <file> [--no-persist] --yes
+  agents share <slot|part> [--out <f>] [--force]
+  agents trust [dir]                     trust repo layer for Tenon parts
+  agents part <add|remove|list|enable|disable|verify> ...
   agents --version | --help
 `;
 
@@ -385,8 +398,10 @@ async function cmdServe(rest: string[]): Promise<void> {
     else if (rest[i].startsWith("--port=")) port = Number(rest[i].slice("--port=".length));
     else if (rest[i] === "--expose") expose = true;
   }
-  const d = createDaemon();
-  const t = await maybeExpose(port, { expose });
+  const d = createDaemon({ layers: true });
+  await d.tenonReady.catch(() => {});
+  const tunnel = d.tenon.use<TunnelApi>("agents.tunnel");
+  const t = await tunnel.expose(port, { expose });
   d.setPublicUrl(t.url);
   const server = d.serve(port);
   const actual = (server as any).port ?? port;
@@ -400,6 +415,137 @@ async function cmdServe(rest: string[]): Promise<void> {
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
   await new Promise(() => {});
+}
+
+function stubHostApi(): HostApi {
+  return {
+    configPath: defaultConfigPath(),
+    cachePath: defaultCachePath(),
+    peers: new Map(),
+    peerAllows: new Map(),
+    acpAsk: async () => {
+      throw new Error("no acp in mechanic runtime");
+    },
+    httpPost: async () => {
+      throw new Error("no http in mechanic runtime");
+    },
+    getWsClient: async () => {
+      throw new Error("no ws in mechanic runtime");
+    },
+    getPeerClient: () => undefined,
+    onPath: () => false,
+    loadConfigFile: () => ({ peers: loadConfigFile().peers as any }),
+    maybeExpose,
+    opts: {},
+  };
+}
+
+/** Resolve a slot-or-part id to its live runtime entry (suffix match:
+ *  `router` -> `agents.router`, `store` -> `agents.store`, etc.). */
+export function resolvePartEntry(
+  rt: TenonRuntime,
+  target: string,
+): { def: PartDef; api: unknown } {
+  const byId = rt.parts.get(target);
+  if (byId) return { def: byId.def, api: byId.next?.api ?? byId.api };
+  const pid = rt.slotProvider.get(target);
+  if (pid) {
+    const e = rt.parts.get(pid);
+    if (e) return { def: e.def, api: e.next?.api ?? e.api };
+  }
+  // Suffix match: `router` matches `agents.router` / `router.direct`.
+  for (const e of rt.parts.values()) {
+    if (e.def.slot === target || e.def.slot.endsWith(`.${target}`) || e.def.id === target || e.def.id.endsWith(`.${target}`)) {
+      return { def: e.def, api: e.next?.api ?? e.api };
+    }
+  }
+  throw new Error(`unknown slot or part "${target}" (see 'agents inspect')`);
+}
+
+/** Shared mechanic wiring: user parts dir + lockfile path + project trust. */
+export function mechanicBaseOpts(skipConfirm: boolean): {
+  cwd: string;
+  partsDir: string;
+  lockPath: string;
+  isMcp: boolean;
+  skipConfirm: boolean;
+  isTrusted: (cwd: string) => boolean;
+  resolveTarget: typeof resolvePartEntry;
+} {
+  return {
+    cwd: process.cwd(),
+    partsDir: userPartsDir(),
+    lockPath: agentsLockFile(),
+    isMcp: false,
+    skipConfirm,
+    isTrusted: (cwd: string) => isRepoTrusted(APP_NAME, cwd),
+    resolveTarget: resolvePartEntry,
+  };
+}
+
+/** Read-only mechanic commands never require --yes; mutating swap/add/remove do. */
+function isReadOnlyMechanic(cmd: string): boolean {
+  return cmd === "eject" || cmd === "share" || cmd === "trust" || cmd === "verify" || cmd === "list" || cmd === "inspect";
+}
+
+async function cmdInspect(rest: string[]): Promise<void> {
+  if (await daemonHealthy()) {
+    const res = await fetch(daemonBase() + "/tenon/inspect", { headers: { ...ownerHeaders() } });
+    const j = (await res.json()) as any;
+    if (!res.ok) {
+      console.error(`error: ${j.error ?? res.status}`);
+      process.exit(1);
+    }
+    console.log(JSON.stringify(rest.includes("--json") ? j : (j.parts ?? j), null, 2));
+    return;
+  }
+  const rt = await bootAgentsRuntime(stubHostApi(), { layers: true });
+  const r = await runMechanic(rt, APP_NAME, "inspect", [], {
+    ...mechanicBaseOpts(true),
+    stdout: (s) => console.log(s),
+  });
+  if (r.code !== 0) process.exit(1);
+}
+
+async function cmdMechanic(cmd: string, rest: string[]): Promise<void> {
+  const rt = await bootAgentsRuntime(stubHostApi(), { layers: true });
+  const live = await daemonHealthy();
+  // Pre-resolve suffix targets (router -> agents.router) to canonical slot
+  // ids: runtime ejectPart only matches exact slot/part ids.
+  const resolvedRest = [...rest];
+  if ((cmd === "eject" || cmd === "swap" || cmd === "share" || cmd === "verify") && resolvedRest.length > 0) {
+    try {
+      const t = resolvedRest[0]!;
+      if (!t.startsWith("--")) {
+        const entry = resolvePartEntry(rt, t);
+        resolvedRest[0] = entry.def.slot;
+      }
+    } catch {
+      // Leave as-is; runMechanic reports the unknown target.
+    }
+  }
+  const r = await runMechanic(rt, APP_NAME, cmd, resolvedRest, {
+    ...mechanicBaseOpts(isReadOnlyMechanic(cmd)),
+    stdout: (s) => console.log(s),
+    cwd: process.cwd(),
+    onSwap: live
+      ? async (file: string, _def: any, slot: string) => {
+          try {
+            const res = await fetch(daemonBase() + "/tenon/swap", {
+              method: "POST",
+              headers: { "content-type": "application/json", ...ownerHeaders() },
+              body: JSON.stringify({ file, slot, cwd: process.cwd() }),
+            });
+            const j = (await res.json()) as any;
+            if (!res.ok || j.ok === false) return { ok: false, error: j.error ?? `daemon swap HTTP ${res.status}` };
+            return { ok: true };
+          } catch (e) {
+            return { ok: false, error: (e as Error).message };
+          }
+        }
+      : undefined,
+  });
+  if (r.code !== 0) process.exit(r.code);
 }
 
 async function main(): Promise<void> {
@@ -426,6 +572,16 @@ async function main(): Promise<void> {
   if (cmd === "remove" || cmd === "rm") return cmdRemove(rest);
   if (cmd === "mcp") return runMcpStdio(rest);
   if (cmd === "serve") return cmdServe(rest);
+  if (cmd === "inspect") return cmdInspect(rest);
+  if (cmd === "eject" || cmd === "swap" || cmd === "share" || cmd === "trust") return cmdMechanic(cmd, rest);
+  if (cmd === "part") {
+    const [sub, ...args] = rest;
+    if (!sub) {
+      console.error("usage: agents part <add|remove|list|enable|disable|verify> ...");
+      process.exit(2);
+    }
+    return cmdMechanic(sub, args);
+  }
   console.error(USAGE);
   process.exit(cmd ? 2 : 0);
 }

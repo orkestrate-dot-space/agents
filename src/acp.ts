@@ -57,6 +57,19 @@ interface Pending {
   reject: (e: Error) => void;
 }
 
+/** Live snapshot of the process environment for child processes.
+ * NOTE: `{ ...process.env }` and bare inheritance can miss variables
+ * assigned after startup in some runtimes, so copy key by key. */
+export function liveEnv(extra: Record<string, string> = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const k of Object.keys(process.env)) {
+    const v = process.env[k];
+    if (v !== undefined) out[k] = v;
+  }
+  for (const [k, v] of Object.entries(extra)) out[k] = v;
+  return out;
+}
+
 /** Line-delimited JSON-RPC 2.0 transport over a spawned ACP binary's stdio. */
 export class StdioAcpTransport implements AcpTransport {
   closed = false;
@@ -89,6 +102,7 @@ export class StdioAcpTransport implements AcpTransport {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        env: liveEnv(),
       });
     } catch (e) {
       throw new Error(`acp spawn failed: ${this.command}: ${(e as Error).message}`);
@@ -404,6 +418,13 @@ export class HttpPullAcpTransport implements AcpTransport {
     this.lastPoll = Date.now();
   }
 
+  /** Fresh poll from a worker that previously said bye: it is alive again,
+   * so the grace-window disconnect is cancelled. */
+  rejoin(): void {
+    this.byeAt = null;
+    this.lastPoll = Date.now();
+  }
+
   /** Online while polling recently and not past the post-bye grace window. */
   isOnline(now = Date.now()): boolean {
     if (this.byeAt !== null) return now - this.byeAt < HttpPullAcpTransport.GRACE_MS;
@@ -495,6 +516,17 @@ export interface AcpClientOptions {
   onElicitationRequest?: (params: any) => Promise<any> | any;
 }
 
+let acpRequestSeq = 1;
+/** Process-wide monotonic ACP request id source. Replacement clients draw
+ * from the same sequence so an id is never reused within the process: a
+ * delayed reply from a retired pull connection can then never complete a
+ * new pending request with a stale result. */
+export function nextGlobalAcpRequestId(): number {
+  const id = acpRequestSeq;
+  acpRequestSeq = acpRequestSeq >= Number.MAX_SAFE_INTEGER - 1 ? 1 : acpRequestSeq + 1;
+  return id;
+}
+
 function normalizeConfigOptions(input: Record<string, unknown>): Record<string, unknown> {
   // Normalize legacy ACP modes (e.g. {mode:'write'}) into configOptions shape.
   const out: Record<string, unknown> = { ...(input ?? {}) };
@@ -517,7 +549,9 @@ export class AcpClient {
   onPermissionRequest?: (params: any) => Promise<any> | any;
   onElicitationRequest?: (params: any) => Promise<any> | any;
 
-  private nextId = 1;
+  /** Request ids are process-wide (nextGlobalAcpRequestId), never a
+   * client-local counter: a replacement client must not reuse an id from a
+   * retired connection (see request()). */
   private pending = new Map<number, Pending>();
   private chunkHandlers = new Map<string, (text: string) => void>();
   private accText = new Map<string, string>();
@@ -738,7 +772,10 @@ export class AcpClient {
   }
 
   request(method: string, params: unknown, signal?: AbortSignal): Promise<any> {
-    const id = this.nextId++;
+    // Process-wide unique ids: a replacement client must never reuse an id
+    // from a retired connection, or a delayed reply from the old connection
+    // could complete the new client's pending request with a stale result.
+    const id = nextGlobalAcpRequestId();
     return new Promise((resolve, reject) => {
       if (signal?.aborted) {
         reject(new Error("aborted"));

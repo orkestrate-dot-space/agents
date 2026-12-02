@@ -1,75 +1,37 @@
+<p align="center">
+  <a href="https://github.com/orkestrate-dot-space/agents/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/orkestrate-dot-space/agents/ci.yml?color=000&label=ci" alt="CI status"></a>
+  <img src="https://img.shields.io/badge/built%20on-Tenon-000" alt="built on Tenon">
+  <img src="https://img.shields.io/badge/bun-%3E%3D1.4-000" alt="Bun >= 1.4">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-000" alt="MIT license"></a>
+</p>
+
 # @orkestrate/agents
 
-Zero-config multi-agent router (Bun + TypeScript, zero external npm dependencies).
-Pure ACP + OpenTunnel core.
+Zero-config multi-agent router over pure ACP JSON-RPC 2.0 — local CLIs on `PATH` plus WebSocket and HTTP peers, fronted by one daemon, one CLI, and one 4-tool MCP server. Built on [@orkestrate/tenon](https://github.com/orkestrate-dot-space/tenon).
 
-Peers are auto-discovered: local ACP binaries on `PATH` (`opencode`, `agy`,
-`fx`, spoken to over stdio), plus custom peers from
-`~/.config/orkestrate/agents.json` (ACP-over-WebSocket or plain HTTP
-`POST /ask`), plus inbound ACP agents behind NAT that connect over WebSocket
-`GET /join`. A local daemon on `127.0.0.1:19888` owns peer state, pairing,
-tasks, and the event log. The CLI and the MCP server auto-start the daemon
-if it isn't listening.
+Peers are auto-discovered: local ACP binaries (`opencode`, `agy`, `fx` over stdio), custom peers from `~/.config/orkestrate/agents.json` (ACP-over-WebSocket or plain HTTP `POST /ask`), plus inbound agents behind NAT over WebSocket `GET /join` or the HTTP pull-loop `GET /join/next`. A local daemon on `127.0.0.1:19888` owns peer state, pairing, tasks (incl. `needs_input`), sessions, and the event log. The CLI and the MCP server auto-start it when needed.
 
-## Usage
+| Isolated agent harnesses | With @orkestrate/agents |
+| --- | --- |
+| One harness, one model, no delegation | Route any prompt to any peer: `agents ask <to> <prompt>` across local, ws, and http agents |
+| Hand-rolled fan-out, sticky sessions, retries | Sticky sessions, FIFO queuing, abort, and failover chains via Tenon slots |
+| Secrets and tokens scattered per integration | `0o600` owner/peer tokens, paired allowlists, caller scoping, 3-hop loop guard |
+| Rewire code to add a backend or store | `swap` a Tenon part live — sqlite persistence, fallback routing, no rewire |
 
-```bash
-agents pair                              # start 10-min pairing, print code + URL
-agents link <url> <code> [id]            # pair with a daemon, save the peer
-agents list                              # honest peer status
-agents ask <to> <prompt...> [--no-wait]  # sync ask, or async with --no-wait
-agents allow <peerId> <agent...>         # let a paired peer ask agents (owner only)
-agents deny <peerId> <agent...>          # remove agents from a peer's allow list
-agents revoke <peerId>                   # revoke a paired peer (owner only)
-agents bridge [--worker] [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>
-agents wrap [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>  # alias of bridge
-agents verify <target> | -- <acp-cmd...>
-agents add <id> --bridge|--wrap [--worker] [--extract <p>] [--timeout <ms>] -- <cmd...>
-agents add <id> [--description <d>] [--concurrency <n>] -- <acp-cmd...>
-agents add <id> [--description <d>] --http <url> [--token <t>]
-agents add <id> [--description <d>] --ws <url> [--token <t>]
-agents add <id> --worker -- <cmd...>
-agents remove <id>                       # alias: agents rm <id>
-agents mcp [--as <caller-id>]            # stdio MCP server (4 tools)
-agents serve [--port 19888] [--expose]   # run the daemon (auto-started otherwise)
-agents --version | --help
+## Quickstart
+
+Requires **Bun >= 1.4**. Zero external npm dependencies.
+
+```sh
+bun add -g @orkestrate/agents
+
+agents list                              # honest peer roster (auto-starts daemon)
+agents ask opencode "summarize this repo"
+agents ask edge "draft the changelog" --no-wait
+agents mcp                               # stdio MCP server for any harness
 ```
 
-`--expose` (or `AGENTS_EXPOSE=1`) publishes the daemon through OpenTunnel
-(`opentunnel`); without it (or when `opentunnel` is not installed) the local
-URL is used. The pairing `url` reflects the public URL when exposed.
-
-As an MCP server it exposes exactly 4 tools:
-
-- `agents_list` → peer roster (compact; drill in with `{agent, sessions?, refresh?}`)
-- `agents_session` → explicit session management (`new|list|load|resume|fork|close|delete`)
-- `agents_send` → start a turn (sync or async; reports `needs_input` when interactive input is required)
-- `agents_task` → check/wait (`any|all`) / respond to / cancel tasks
-  - `agents_send`: Start `{to, prompt, sessionId?, wait?, cwd?, config?, blocks?}` —
-    sync (`wait:true`, default) or async (`wait:false` → `{ taskId }`).
-    Returns compact `toolCalls` summaries; `{ status: 'needs_input', taskId,
-    pendingInput }` when interactive input (permission/elicitation) is required.
-  - `agents_task`: Check `{taskId}` (add `verbose:true` for full
-    `rawInput`/`rawOutput`/diffs), wait `{taskIds, wait: 'any'|'all', timeoutMs}`,
-    answer `{taskId, respond}`, cancel `{taskId, cancel:true}`.
-  - `agents_session`: `{agent, action: new|list|load|resume|fork|close|delete,
-    sessionId?, cwd?, tail?}` (`tail` defaults to 20 with `totalMessages`).
-  - `agents_list`: default compact roster (`id`, `status`, `description`,
-    capability tags); `{agent, sessions?, refresh?}` drills into
-    `configOptions`, `authMethods`, and live sessions.
-
-It also speaks `notifications/cancelled` (aborts an in-flight sync
-`agents_send`) and forwards `notifications/progress`. Caller identity comes
-from the MCP `initialize` `clientInfo.name` (or `--as <id>`) and is forwarded
-as the first hop of the 3-hop loop-guard trace.
-
-Non-blocking asks: run `agents_send` with `wait:true` inside a background
-subagent, or run it with `wait:false` and then check the task with
-`agents_task {"taskId": "<id>"}`.
-
-## Custom peers
-
-`~/.config/orkestrate/agents.json`:
+Custom peers in `~/.config/orkestrate/agents.json`:
 
 ```json
 {
@@ -81,221 +43,138 @@ subagent, or run it with `wait:false` and then check the task with
 }
 ```
 
-`ws` peers speak ACP JSON-RPC 2.0 over WebSocket. `http` peers receive
-`POST {url}/ask` with `{ to, prompt, sessionId?, from?, trace? }`.
+Agent onboarding: see `skills/create-acp-agent/SKILL.md`, then close the loop with `agents verify`.
 
-## Pairing + inbound agents
+## MCP surface (4 tools)
 
-On the public daemon: `agents pair` prints an 8-char code (40 bits, 10-min
-TTL, voided after 5 wrong attempts) plus the URL to link against. On the
-other machine: `agents link <url> <code>` registers and saves the peer.
+`agents mcp [--as <caller-id>]` speaks stdio JSON-RPC (`initialize`, `tools/list`, `tools/call`, plus `notifications/cancelled` abort and `notifications/progress` forwarding). Caller identity comes from `initialize` `clientInfo.name` (or `--as`) and seeds the 3-hop loop-guard trace.
 
-Behind-NAT ACP agents connect with a pairing token instead:
+- `agents_list` → peer roster (compact; drill in with `{agent, sessions?, refresh?}` for `configOptions`, `authMethods`, live sessions).
+- `agents_session` → `{agent, action: new|list|load|resume|fork|close|delete|set_config_option, sessionId?, cwd?, tail?, key?, value?}` (`tail` defaults to 20).
+- `agents_send` → start a turn: `{to, prompt, sessionId?, wait?, cwd?, config?, blocks?}` (sync `wait:true` default, async `wait:false` → `{taskId}`); returns text + compact `toolCalls`, or `{status:'needs_input', taskId, pendingInput}`; `{taskId}` alone fetches a finished turn.
+- `agents_task` → `{taskId?, taskIds?, wait?: any|all, timeoutMs?, verbose?, respond?, cancel?}` — check one, wait efficiently, answer interactive input, or cancel.
 
-```bash
-# Bearer auth; first frame must be {"t":"hello","id":"...","name":"..."},
-# then raw ACP JSON-RPC 2.0 frames.
-wscat -H "Authorization: Bearer <token>" -c 'wss://host/join'
+Non-blocking pattern: `agents_send` with `wait:false`, then `agents_task {"taskId": "<id>"}` — or run the sync call inside a background subagent.
+
+## CLI
+
+```
+agents pair                              start 10-min pairing, print code + URL
+agents link <url> <code> [id]            pair with a daemon, save the peer
+agents list                              peer roster with honest status
+agents ask <to> <prompt...> [--no-wait] [--session <id>]
+agents allow <peerId> <agent...>         let a paired peer ask agents (owner only)
+agents deny <peerId> <agent...>          remove agents from a peer's allow list
+agents revoke <peerId>                   revoke a paired peer (owner only)
+agents bridge [--worker] [--name <n>] [--extract <p>] [--timeout <ms>] -- <cmd...>
+agents wrap ...                          alias of bridge (one-shot mode)
+agents verify <target> | -- <acp-cmd...> ACP TCK: initialize/capabilities/session/prompt/cancel
+agents add <id> --bridge|--wrap [--worker] [--extract <p>] [--timeout <ms>] -- <cmd...>
+agents add <id> [--description <d>] [--concurrency <n>] -- <acp-cmd...>
+agents add <id> [--description <d>] --http <url> [--token <t>]
+agents add <id> [--description <d>] --ws <url> [--token <t>]
+agents add <id> --worker -- <cmd...>      add a pull-loop worker peer
+agents remove <id> | agents rm <id>      remove a custom peer (owner only)
+agents mcp [--as <caller-id>]            stdio MCP server (4 tools)
+agents serve [--port 19888] [--expose]   run the daemon (auto-started otherwise)
+agents inspect [--json]                  tenon slots (live daemon, else local runtime)
+agents eject <slot|part> [--out <f>] [--force]
+agents swap <slot|part> --with <file> [--no-persist] --yes
+agents share <slot|part> [--out <f>] [--force]
+agents trust [dir]                       trust repo layer for Tenon parts
+agents part <add|remove|list|enable|disable|verify> ...
+agents --version | --help
 ```
 
-Headerless browsers/extensions (no custom headers) connect without
-`Authorization` and prove the token in the first frame instead:
-`{"t":"hello","id":"...","name":"...","token":"<pairing-token>"}` (strict 5s
-hello timeout; missing/invalid tokens close with `4401`). `?token=` query
-params are always rejected with `401`. A paired token binds the socket to the
-registered peer id (hello `id` spoofing is ignored).
+`--expose` (or `AGENTS_EXPOSE=1`) publishes the daemon through OpenTunnel; otherwise the pairing `url` is the local URL.
 
-Library-free workers (Selenium in `tmux`, bash loops, Workers, CI) use the
-HTTP pull-loop instead (Bearer auth): `GET /join/next?id=<peerId>`
-(long-poll) drains daemon→peer requests; `POST /join/reply/:reqId`,
-`POST /join/update`, `POST /join/permission/:reqId`,
-`POST /join/elicit/:reqId` answer; `POST /join/bye` leaves (15s grace window
-keeps the peer `online`).
+## Built on @orkestrate/tenon
 
-The agent shows as `online` while the socket is open and `offline` on close.
-Local ACP agents can be exposed upstream over `GET /acp?agent=<id>`
-(Bearer auth), which proxies raw ACP frames to the local binary.
+The daemon runs on Tenon slots (`agents.host` internal plus 6 public slots). Builtins live in `src/parts/` (standalone, zero `../` imports); showcases live in `examples/parts/`. Layers load from `~/.config/orkestrate/agents/parts/` plus trust-gated `<cwd>/.agents/parts/` (`agents trust`).
 
-## Auth (owner token) + peer allow lists
+| Slot | Cardinality | Builtin | Role |
+| --- | --- | --- | --- |
+| `agents.discovery` | multi | `discovery.path`, `discovery.config` | Find peers: binaries on `PATH` + `agents.json` |
+| `agents.transport` | multi | `transport.stdio`, `transport.ws`, `transport.pull`, `transport.http` | Speak ACP: stdio / ws / pull-loop / `POST /ask` |
+| `agents.router` | single | `router.direct` | Resolve `to` → peer chain (swap for failover) |
+| `agents.policy` | multi | `policy.default` | Gate asks: auth, allowlists, loop guard, limits |
+| `agents.tunnel` | single | `tunnel.opentunnel` | Expose daemon publicly or stay loopback |
+| `agents.store` | single | `store.memory` | Tasks, events, sessions (swap for persistence) |
 
-The daemon may be published publicly through the tunnel, so every route
-except `GET /health` and `POST /pair/<code>` requires a bearer token sent
-as the `Authorization: Bearer <token>` header. Query-string tokens
-(`?token=...`) are never accepted. Missing/invalid tokens get
-`401 {"error":"unauthorized"}`; a valid paired-peer token used on an
-owner-only route gets `403`. Tokens are compared in constant time.
+Swap in the showcases without touching the core:
 
-- On first start the daemon mints an owner token and persists it as
-  `serverToken` in `~/.config/orkestrate/agents.json` (or `AGENTS_TOKEN`
-  when set). The file is written with mode `0600`, atomically (temp file +
-  rename), as are all token writes (`link`, pairing, `allow`, revoke).
-- If the config file exists but is not valid JSON, the daemon refuses to
-  start (`config at <path> is not valid JSON; fix or move it`) instead of
-  minting a new token over it.
-- Local clients (`agents pair/list/ask/allow/deny/revoke`, the MCP server)
-  send `Authorization: Bearer <owner-token>`, read from the config file (or
-  `AGENTS_TOKEN`) on each call.
-- `agents link <url> <code>` hits the remote public `POST /pair/<code>`
-  and saves the returned peer token; HTTP peers send it as Bearer auth
-  on remote `/ask`.
+- `examples/parts/store-sqlite.ts` (`store.sqlite`, `agents.store`) — real persistence via `bun:sqlite` WAL at `$AGENTS_SQLITE_DB` (or `~/.config/orkestrate/agents/state.db`, `0600`): tasks survive restarts with TTL/count eviction, events capped at 2000, sessions persisted.
+- `examples/parts/router-fallback.ts` (`router.fallback`, `agents.router`) — failover chains from `opts.fallbacks` or `AGENTS_FALLBACKS` JSON (e.g. `{"primary":["backup1","backup2"]}`), plus automatic failover appending any healthy peer.
 
-A paired peer may only reach agents the owner allowed
-(`paired: [{id, token, allow?: [<agent-id>]}]`, default empty = may ask
-nothing). The allow list gates `POST /ask` (`to`) and the `/acp`
-WebSocket upgrade (`agent`); anything else gets
-`403 {"error":"forbidden: <peer> may not ask <agent>"}`. The owner is
-unrestricted. `agents allow <peerId> <agent...>` /
-`agents deny <peerId> <agent...>` (owner-only `POST /allow`) update the
-list in memory and in the config file; `agents list` prints each paired
-peer's allow list.
+```sh
+agents swap agents.store --with examples/parts/store-sqlite.ts --yes
+agents swap agents.router --with examples/parts/router-fallback.ts --yes
+agents inspect   # verify the live daemon picked them up
+```
 
-Caller scoping: every task records its caller (`"owner"` or the paired
-peer id). Paired peers only see their own tasks (`/tasks`, `/tasks/<id>`,
-cancel) and only their own events (events whose `taskId` belongs to them,
-or whose `peerId` is them); the owner sees everything. Sessions are also
-caller-bound: once a session id is created by one caller, a different
-non-owner caller passing the same `sessionId` gets `403`.
+Mechanic routes are owner-only and loopback: `GET /tenon/inspect`, `POST /tenon/swap`.
 
-Request limits: POST bodies over 1 MiB are rejected with `413`;
-`prompt` must be a string of at most 200,000 chars; `trace` is capped at
-3 hops of at most 64 chars each.
+## Pairing
 
-Loop-guard trace inheritance: an agent reached over ACP cannot echo the
-trace back (prompts carry no trace field), so when a paired peer calls
-`POST /ask` while one or more tasks addressed to it are still `running`,
-the daemon prepends the most recently created such task's trace to the
-caller's trace (order kept, nothing deduped) before the 3-hop check.
-An owner call inherits the same way by name (`from`, else the first trace
-entry); the combined trace is capped before it is echoed in
-`trace-depth-exceeded` errors.
+On the public daemon `agents pair` prints an 8-char code (40 bits, 10-min TTL, voided after 5 wrong attempts) plus the URL to link against. On the other machine `agents link <url> <code> [id]` registers and saves the peer.
 
-Route table:
+Behind-NAT agents join with a pairing token: `wscat -H "Authorization: Bearer <token>" -c 'wss://host/join'` (first frame `{"t":"hello","id":...,"name":...}`, strict 5s hello timeout, `?token=` rejected with `401`). Headerless clients send the token in the hello frame instead. Library-free workers (tmux/CI/Workers) use the HTTP pull-loop (Bearer auth): `GET /join/next?id=<peerId>` long-polls, `POST /join/reply/:reqId` answers, `POST /join/update` streams `session/update`, `POST /join/permission/:reqId` and `POST /join/elicit/:reqId` block on the caller, `POST /join/bye` leaves. Presence grace is 15s; `GET /acp?agent=<id>` (Bearer) proxies raw ACP frames to a local binary.
 
-| Route | Auth |
-| --- | --- |
-| `GET /health` | public |
-| `POST /pair/<code>` | public (5 wrong attempts void pairing) |
-| `POST /pair/start` | owner only |
-| `POST /revoke` (`{"id":"<peerId>"}`) | owner only |
-| `POST /allow` (`{"id","agents","allow"}`) | owner only |
-| `POST /ask`, `GET /acp?agent=<id>` (WS upgrade) | owner, or paired peer allowed for that agent |
-| everything else (`/agents`, `/tasks*`, `/events*`, `/join`) | owner or paired peer (tasks/events caller-scoped; `GET /agents` adds a `paired` allow-list roster for the owner) |
+## Auth
 
-`agents revoke <peerId>` deletes that peer's tokens from memory and the
-config file, closes its open `/join` socket (peer shows `offline`,
-`peer.revoked` event), and returns `{ok:true, id}` (`404` when unknown).
+Every route except `GET /health` and `POST /pair/<code>` requires `Authorization: Bearer <token>` (query-string tokens rejected; constant-time compare; `401` unauth, `403` for paired peers on owner-only routes). First start mints an owner token persisted as `serverToken` in `agents.json` (`0600`, atomic write; `AGENTS_TOKEN` overrides; daemon refuses to start over invalid JSON). `agents link` saves the returned peer token; HTTP peers forward it as Bearer on `/ask`. Paired peers default to allow-nothing and are gated per-agent (`403 {"error":"forbidden: <peer> may not ask <agent>"}`); `agents allow/deny` (owner-only `POST /allow`) update memory + config. Every task records its caller; paired peers see only their own tasks/events/sessions (explicit `sessionId` reuse across callers → `403`). Bodies over 1 MiB → `413`; `prompt` ≤ 200,000 chars; `trace` ≤ 3 hops × 64 chars with inheritance for in-flight turns.
 
-## Peer description, concurrency & capability cache
+## Bridge
 
-Peers may declare `description` (routing signal), `concurrency` (max parallel
-turns; default 1 for stateful inbound/pull workers, unlimited for native ACP —
-extra turns queue FIFO and honor abort), and `idleTimeoutMs`. `GET /agents`
-serves the roster from a disk cache (`~/.config/orkestrate/cache.json` or
-`AGENTS_CACHE`) and never cold-spawns binaries; `GET /agents?refresh=1` or
-`GET /agents/:id` probes live (`agentInfo`, `agentCapabilities`,
-`authMethods`, `configOptions`).
+Turn any stdin/stdout CLI into an ACP agent on stdio (`wrap` is the one-shot alias; `--worker` serves the pull-loop instead):
 
-Implicit turns reuse the caller's idle sticky session (`sessionReused: true`)
-or auto-open a parallel session while it is busy (`sessionReused: false`); an
-explicit busy `sessionId` fails fast with `409 { error: 'session busy',
-blockingTaskId }`.
-
-Tasks waiting on interactive input report `status: 'needs_input'` with
-`pendingInput`; wake them with `POST /tasks/:id/respond` or wait efficiently
-with `POST /tasks/wait { taskIds, wait: 'any'|'all', timeoutMs }`.
-`GET /tasks/:id?verbose=1` returns full tool-call detail.
-
-## agents bridge (agents wrap is its alias)
-
-Turn any stdin/stdout CLI into an ACP agent on stdio:
-
-```bash
-agents wrap -- echo hello                    # stdin mode: prompt goes to stdin
+```sh
+agents wrap -- echo hello
 agents wrap -- claude -p --output-format json -- '{prompt}'
-agents wrap --extract reply -- mybot --json  # parse stdout JSON, emit .reply
-agents wrap --timeout 60000 -- slow-cmd
+agents wrap --extract reply -- mybot --json
+agents add gpt --wrap --extract text -- agent-webmcp call gpt --prompt '{prompt}'
 ```
 
-- Placeholders in args: `{prompt}`, `{prompt_json}`, `{session}`, `{cwd}`.
-  If no `{prompt}`/`{prompt_json}` arg is present, the prompt is piped on
-  stdin. `AGENTS_PROMPT` / `AGENTS_SESSION_ID` / `AGENTS_CWD` are also set.
-- `--extract <dot.path>` collects stdout, parses the last valid JSON line,
-  and emits the field (e.g. `reply`, `data.text`). When the JSON has an
-  `error` field and the path is missing, the error (+ `remediation`/`message`)
-  is surfaced.
-- Non-zero exit throws `wrap command exited (<code>): <stderr-or-stdout-tail>`.
-- `session/cancel` (and `--timeout`) kills the child (TERM, then KILL).
+Placeholders `{prompt}`, `{prompt_json}`, `{session}`, `{cwd}` (else prompt on stdin; `AGENTS_PROMPT`/`AGENTS_SESSION_ID`/`AGENTS_CWD` set); `--extract <dot.path>` emits the last valid JSON line's field; non-zero exit throws; `session/cancel` and `--timeout` kill the child.
 
-## agents verify
+## Verify
 
-ACP TCK against a stdio command, a `ws://` URL, or a live daemon peer:
+ACP TCK against a stdio command, a `ws://` URL, or a live daemon peer — checks `initialize`, declared capabilities, `session/new`, `session/prompt`, `session/cancel`:
 
-```bash
+```sh
 agents verify -- ./my-agent --acp
 agents verify ws://edge.example.com/acp
 agents verify mybot
 ```
 
-Checks `initialize`, declared `agentCapabilities`, `session/new`,
-`session/prompt`, and `session/cancel`. Authors: see
-`skills/create-acp-agent/SKILL.md` for the full contract (native SDKs,
-`/join` first-frame auth, `/join/next` pull-loop, `agents bridge --worker`,
-one-shot CLI, adapter) and close the loop with `agents verify`.
+## Security
 
-## agents add / remove
+`0o600` owner/peer tokens, paired allowlists with caller scoping, 3-hop loop guard, 4-tool-only MCP wall, loopback + owner-only `/tenon/*` mechanic endpoints, and the `.agents/parts/` trust gate. See [SECURITY.md](SECURITY.md) to report vulnerabilities to `support@orkestrate.space`.
 
-Add a custom peer (owner only, persisted to `~/.config/orkestrate/agents.json`):
+## Architecture
 
-```bash
-agents add web --wrap --extract reply -- python3 ./bot.py -- '{prompt_json}'
-agents add chat -- bun ./examples/http-acp.ts
-agents add svc --http http://127.0.0.1:19001 --token XYZ
-agents add edge --ws wss://edge.example.com/acp --token XYZ
-agents remove web   # alias: agents rm web
+```
+peers (stdio ACP | ws ACP | http POST /ask | join socket | join pull-loop)
+  └─▶ daemon 127.0.0.1:19888 ── Tenon runtime (6 slots + agents.host)
+        ├─ tasks / sessions / events (store slot, default memory)
+        ├─ pairing + allowlists + caller scoping (policy slot)
+        └─ CLI ──▶ HTTP ──▶ daemon ◀── MCP (4 tools: list/session/send/task)
 ```
 
-`POST /peers` (`{id, acp|ws|http}`) and `DELETE /peers/:id` are owner-only
-(`401` unauth, `403` for paired peers). New peers appear in `/agents`
-immediately and survive restarts.
+| Module | Role |
+| --- | --- |
+| `src/index.ts` | CLI verbs (`pair/link/list/ask/allow/deny/revoke/add/remove/mcp/serve/inspect/eject/swap/share/trust/part`) |
+| `src/daemon.ts` | Daemon: HTTP routes, pairing, tasks, sessions, events, `/join`, `/acp`, `/tenon/*` |
+| `src/mcp.ts` | Stdio MCP server: exactly 4 tools + cancel/progress notifications |
+| `src/tenon.ts` | Slot defs, builtin app builder, layer-aware runtime boot |
+| `src/acp.ts` | ACP client: stdio/ws framing, `session/*` turns, cancel |
+| `src/adapter.ts` | `serveAcp` / `createAcpServer`: zero-dep ACP v1 server SDK |
+| `src/bridge.ts` / `src/wrap.ts` | Wrap any CLI as an ACP agent (one-shot + `--worker` pull-loop) |
+| `src/verify.ts` | ACP TCK runner |
+| `src/tunnel.ts` | OpenTunnel expose helper |
+| `src/qr.ts` / `src/qrcodegen.ts` | Pairing-URL QR rendering |
+| `src/parts/*` | Builtin slot parts (discovery/transport/router/policy/tunnel/store) |
 
-## @orkestrate/agents/adapter (serveAcp)
+## License
 
-Zero-dependency ACP v1 server SDK:
-
-```ts
-import { serveAcp } from "@orkestrate/agents/adapter";
-
-await serveAcp({
-  name: "my-agent",
-  ask: async ({ prompt, sessionId, cwd, signal, emit }) => {
-    emit("streaming chunk...");
-    return "final text"; // or async function* for streaming
-  },
-});
-```
-
-`createAcpServer({name, ask}, send)` handles `initialize`, `session/new`,
-`session/prompt` (string + `agent_message_chunk` streaming + `session/cancel`),
-and unknown-method `-32601` errors. `serveAcp` wires it to stdio NDJSON.
-
-See `examples/mintlify-acp.ts` and `examples/http-acp.ts`.
-
-## Recipes
-
-```bash
-# agent-webmcp ChatGPT/Gemini page tool via wrap (placeholder substitution)
-agents add gpt --wrap --extract text -- agent-webmcp call gpt --prompt '{prompt}'
-agents ask gpt "summarize this page"
-
-# claude -p (JSON output, extract the reply field)
-agents wrap --extract result -- claude -p --output-format json -- '{prompt}'
-agents add claude --wrap --extract result -- claude -p --output-format json -- '{prompt}'
-
-# Mintlify assistant (SSE streaming, see examples/mintlify-acp.ts)
-MINTLIFY_DOMAIN=docs.example.com MINTLIFY_API_KEY=... bun examples/mintlify-acp.ts
-agents add docs -- bun ./examples/mintlify-acp.ts
-
-# Custom HTTP / Vercel Eve agent (see examples/http-acp.ts)
-AGENT_URL=http://127.0.0.1:3000/ask bun examples/http-acp.ts
-agents add eve -- bun ./examples/http-acp.ts
-```
+[MIT](LICENSE)

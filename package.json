@@ -1,8 +1,8 @@
 {
   "name": "@orkestrate/agents",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
-  "description": "Zero-config multi-agent router: local ACP CLIs plus ws/wss and http peers. Daemon, MCP server, CLI.",
+  "description": "Zero-config multi-agent router over pure ACP: local CLIs plus ws/wss and http peers. Daemon, MCP server, CLI — built on Tenon.",
   "bin": {
     "agents": "./src/index.ts"
   },
@@ -13,9 +13,12 @@
   "scripts": {
     "test": "bun test"
   },
+  "dependencies": {
+    "@orkestrate/tenon": "github:orkestrate-dot-space/tenon#v0.1.0"
+  },
   "license": "MIT",
   "engines": {
-    "bun": ">=1.1"
+    "bun": ">=1.4"
   },
   "publishConfig": {
     "access": "public"

@@ -3,19 +3,38 @@
 // (b) pairing + 5-strike lockout + inbound WS /join mock ACP peer
 // (c) async taskId + tasks/cancel triggering ACP session/cancel
 // (d) 3-hop trace guard + events cursor
-import { describe, expect, test } from "bun:test";
-import { readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
-import { basename } from "node:path";
-import { createDaemon, loadConfigFile, loadOwnerToken, removeConfigPeer, type Daemon } from "./daemon";
-import { createMcpHandler } from "./mcp";
-import { AcpClient, HttpPullAcpTransport, StdioAcpTransport, getAcpClient, type AcpTransport } from "./acp";
-import { createAcpServer, serveAcp } from "./adapter";
-import { extractJsonPath, parseWrapArgs } from "./wrap";
-import { parseBridgeArgs } from "./bridge";
-import { verifyAcpClient, verifyTarget } from "./verify";
+import { afterAll, describe, expect, test } from "bun:test";
+import { mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { basename, dirname, join } from "node:path";
+import { createDaemon, loadConfigFile, loadOwnerToken, removeConfigPeer, type Daemon } from "../src/daemon";
+import { createMcpHandler } from "../src/mcp";
+import { AcpClient, HttpPullAcpTransport, StdioAcpTransport, getAcpClient, type AcpTransport } from "../src/acp";
+import { createAcpServer, serveAcp } from "../src/adapter";
+import { extractJsonPath, parseWrapArgs } from "../src/wrap";
+import { parseBridgeArgs } from "../src/bridge";
+import { verifyAcpClient, verifyTarget } from "../src/verify";
+
+// All test artifacts (configs, scripts, marker files) live under one temp
+// dir per file and are removed afterwards, so repeated runs don't
+// accumulate files (some contain fixture tokens).
+const TEST_TMP = join(
+  process.env.TMPDIR ?? "/tmp",
+  `agents-test-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+mkdirSync(TEST_TMP, { recursive: true });
+afterAll(() => {
+  try {
+    rmSync(TEST_TMP, { recursive: true, force: true });
+  } catch {}
+});
+
+function tmpPath(name: string): string {
+  return join(TEST_TMP, name);
+}
 
 function tmpConfig(): string {
-  return `/tmp/agents-test-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+  return tmpPath(`cfg-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
 }
 
 function withToken(token?: string): Record<string, string> {
@@ -73,7 +92,7 @@ describe("(a) local ACP discovery + zero phone hardcoding", () => {
   });
 
   test("src + README contain zero phone hardcoding", async () => {
-    const dir = new URL("./", import.meta.url).pathname;
+    const dir = fileURLToPath(new URL("../src/", import.meta.url));
     const files = ["daemon.ts", "index.ts", "acp.ts", "tunnel.ts", "mcp.ts", "adapter.ts", "wrap.ts", "bridge.ts", "verify.ts"];
     for (const f of files) {
       const text = await Bun.file(dir + f).text();
@@ -250,6 +269,10 @@ describe("(c) async taskId + tasks/cancel triggers ACP session/cancel", () => {
 
     let cancelSeen = false;
     let promptSeen = false;
+    let releaseMock!: () => void;
+    const mockGate = new Promise<void>((r) => {
+      releaseMock = r;
+    });
     const safeSend = (msg: unknown) => {
       try {
         serverSide.send(msg);
@@ -266,7 +289,10 @@ describe("(c) async taskId + tasks/cancel triggers ACP session/cancel", () => {
         safeSend({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-cancel-1" } });
       } else if (m.method === "session/prompt") {
         promptSeen = true;
-        await sleep(300); // slow agent: cancel must win
+        // Hold the reply until the test cancels: no fixed sleep that a
+        // slow runner could outlast (reply-before-cancel would flip the
+        // assertions below).
+        await mockGate;
         safeSend({
           jsonrpc: "2.0",
           method: "session/update",
@@ -308,7 +334,13 @@ describe("(c) async taskId + tasks/cancel triggers ACP session/cancel", () => {
     await waitFor(() => promptSeen, 5000);
     expect(promptSeen).toBe(true);
 
-    const cancelled = await post(d, `/tasks/${taskId}/cancel`, {}, "tok-tasks");
+    let cancelled: any;
+    try {
+      cancelled = await post(d, `/tasks/${taskId}/cancel`, {}, "tok-tasks");
+    } finally {
+      // Always release the mock so it cannot stay blocked on failure.
+      releaseMock();
+    }
     expect(cancelled.status).toBe(200);
     expect(cancelled.json.task.status).toBe("cancelled");
 
@@ -939,13 +971,20 @@ describe("(l) task history bounds", () => {
     const running = await post(d, "/ask", { to: "slow", prompt: "bg", wait: false }, "tok-cap");
     expect(running.status).toBe(200);
     const runningId: string = running.json.taskId;
+    const finishedIds: string[] = [];
     for (let i = 0; i < 505; i++) {
       const r = await post(d, "/ask", { to: "fast", prompt: `job ${i}` }, "tok-cap");
       expect(r.status).toBe(200);
+      finishedIds.push(r.json.taskId as string);
     }
     const listed = await get(d, "/tasks", "tok-cap");
     const tasks = listed.json.tasks as any[];
     expect(tasks.filter((t) => t.status === "running").map((t) => t.id)).toEqual([runningId]);
+    const kept = new Set(tasks.map((t) => t.id));
+    // Oldest-first eviction: the newest 500 finished tasks survive, the
+    // oldest five are gone (not merely "at most 500 remain").
+    for (const id of finishedIds.slice(-500)) expect(kept.has(id)).toBe(true);
+    for (const id of finishedIds.slice(0, 5)) expect(kept.has(id)).toBe(false);
     expect(tasks.filter((t) => t.status !== "running").length).toBeLessThanOrEqual(500);
     expect(tasks.length).toBeLessThanOrEqual(501);
     release();
@@ -958,11 +997,19 @@ describe("(l) task history bounds", () => {
 
 describe("(m) corrupt config", () => {
   test("createDaemon throws without minting; loadOwnerToken returns empty", async () => {
-    const cfg = tmpConfig();
-    writeFileSync(cfg, "not json{{{");
-    expect(() => createDaemon({ autoDiscover: false, configPath: cfg })).toThrow(/not valid JSON/);
-    expect(readFileSync(cfg, "utf8")).toBe("not json{{{");
-    expect(loadOwnerToken(cfg)).toBe("");
+    // Isolate from AGENTS_TOKEN: loadOwnerToken prefers env over the file.
+    const saved = process.env.AGENTS_TOKEN;
+    delete process.env.AGENTS_TOKEN;
+    try {
+      const cfg = tmpConfig();
+      writeFileSync(cfg, "not json{{{");
+      expect(() => createDaemon({ autoDiscover: false, configPath: cfg })).toThrow(/not valid JSON/);
+      expect(readFileSync(cfg, "utf8")).toBe("not json{{{");
+      expect(loadOwnerToken(cfg)).toBe("");
+    } finally {
+      if (saved === undefined) delete process.env.AGENTS_TOKEN;
+      else process.env.AGENTS_TOKEN = saved;
+    }
   });
 });
 
@@ -977,10 +1024,16 @@ describe("(n) atomic config writes", () => {
       acpAsk: async () => ({ text: "x", sessionId: "s" }),
     });
     const started = await post(d, "/pair/start", {}, "tok-atom");
+    expect(started.status).toBe(200);
     const linked = await post(d, `/pair/${started.json.code}`, { id: "edge-tmp" });
-    await post(d, "/allow", { id: "edge-tmp", agents: ["opencode"], allow: true }, "tok-atom");
-    await post(d, "/ask", { to: "opencode", prompt: "hi" }, linked.json.token);
-    const leftovers = readdirSync("/tmp").filter((f) => f.startsWith(basename(cfg) + ".tmp-"));
+    expect(linked.status).toBe(200);
+    expect(typeof linked.json.token).toBe("string");
+    const allowed = await post(d, "/allow", { id: "edge-tmp", agents: ["opencode"], allow: true }, "tok-atom");
+    expect(allowed.status).toBe(200);
+    const asked = await post(d, "/ask", { to: "opencode", prompt: "hi" }, linked.json.token);
+    expect(asked.status).toBe(200);
+    // Atomic writes stage next to the config file, so scan its directory.
+    const leftovers = readdirSync(dirname(cfg)).filter((f) => f.startsWith(basename(cfg) + ".tmp-"));
     expect(leftovers).toEqual([]);
   });
 });
@@ -1018,16 +1071,25 @@ describe("(o) request limits", () => {
 });
 
 describe("(p) MCP surface: 4 sharp tools", () => {
-  function mcpWith(routes: Record<string, (body: any) => any>) {
+  interface McpTaskRecord {
+    id: string;
+    to: string;
+    status: string;
+    text?: string;
+  }
+  function mcpWith(
+    routes: Record<string, (body: any, signal?: AbortSignal) => any>,
+    tasks: Record<string, McpTaskRecord> = {},
+  ) {
     return createMcpHandler({
       transport: async (path, init) => {
         const body = init?.body ? JSON.parse(String((init as any).body)) : {};
         for (const [prefix, fn] of Object.entries(routes)) {
-          if (path === prefix || path.startsWith(prefix + "?")) return fn(body);
+          if (path === prefix || path.startsWith(prefix + "?")) return fn(body, init?.signal ?? undefined);
         }
         const m = path.match(/^\/tasks\/([^/]+)$/);
         if (m) {
-          const t = (routes as any).__tasks?.[decodeURIComponent(m[1])];
+          const t = tasks[decodeURIComponent(m[1])];
           if (!t) throw new Error(`unknown task: ${m[1]}`);
           return { task: t };
         }
@@ -1038,29 +1100,39 @@ describe("(p) MCP surface: 4 sharp tools", () => {
 
   function stdRoutes(over: Record<string, (body: any) => any> = {}) {
     return {
-      "/agents": () => ({ agents: [{ id: "a", status: "ready", description: "demo", capabilities: ["chat"] }] }),
-      "/agents/a": () => ({
-        agent: { id: "a", status: "ready", description: "demo", agentCapabilities: { chat: {} }, authMethods: [], configOptions: {} },
-      }),
-      "/sessions/new": (b: any) => ({ sessionId: "s-new-1" }),
-      "/sessions/list": () => ({ sessions: [{ sessionId: "s-new-1" }] }),
-      "/sessions/load": () => ({ sessionId: "s-new-1", messages: [{ role: "user" }], totalMessages: 1 }),
-      "/ask": (b: any) => {
-        if (b.prompt === "need-input") return { status: "needs_input", taskId: "t_ni", pendingInput: { kind: "permission" } };
-        if (b.wait === false) return { taskId: "t_bg", trace: ["a"] };
-        return { text: "hello", sessionId: "s1", taskId: "t_sync", toolCalls: [{ title: "read", kind: "tool_call", status: "ok" }] };
+      routes: {
+        "/agents": () => ({ agents: [{ id: "a", status: "ready", description: "demo", capabilities: ["chat"] }] }),
+        "/agents/a": () => ({
+          agent: { id: "a", status: "ready", description: "demo", agentCapabilities: { chat: {} }, authMethods: [], configOptions: {} },
+        }),
+        "/sessions/new": (b: any) => ({ sessionId: "s-new-1" }),
+        "/sessions/list": () => ({ sessions: [{ sessionId: "s-new-1" }] }),
+        "/sessions/load": () => ({ sessionId: "s-new-1", messages: [{ role: "user" }], totalMessages: 1 }),
+        "/ask": (b: any) => {
+          if (b.prompt === "need-input") return { status: "needs_input", taskId: "t_ni", pendingInput: { kind: "permission" } };
+          if (b.wait === false) return { taskId: "t_bg", trace: ["a"] };
+          return { text: "hello", sessionId: "s1", taskId: "t_sync", toolCalls: [{ title: "read", kind: "tool_call", status: "ok" }] };
+        },
+        "/tasks/wait": (b: any) => ({ tasks: (b.taskIds as string[]).map((id) => ({ id, status: "done", text: "t" })) }),
+        ...over,
       },
-      "/tasks/wait": (b: any) => ({ tasks: (b.taskIds as string[]).map((id) => ({ id, status: "done", text: "t" })) }),
-      __tasks: {
+      tasks: {
         t_run: { id: "t_run", to: "a", status: "running" },
         t_done: { id: "t_done", to: "a", status: "done", text: "hello" },
-      },
-      ...over,
+      } as Record<string, McpTaskRecord>,
     };
   }
+  const mcpStd = () => {
+    const { routes, tasks } = stdRoutes();
+    return mcpWith(routes, tasks);
+  };
+  const mcpStdOver = (over: Record<string, (body: any) => any>) => {
+    const { routes, tasks } = stdRoutes(over);
+    return mcpWith(routes, tasks);
+  };
 
   test("initialize advertises only tools; tools/list has exactly 4 tools with readOnlyHint", async () => {
-    const h = mcpWith(stdRoutes());
+    const h = mcpStd();
     const init = await h.dispatch("initialize", { clientInfo: { name: "tester" } });
     expect(init.capabilities).toEqual({ tools: {} });
     const listed: any = await h.dispatch("tools/list", {});
@@ -1070,7 +1142,7 @@ describe("(p) MCP surface: 4 sharp tools", () => {
   });
 
   test("removed tasks/* and events/* methods return -32601", async () => {
-    const h = mcpWith(stdRoutes());
+    const h = mcpStd();
     for (const m of [
       "tasks/list",
       "tasks/get",
@@ -1087,7 +1159,7 @@ describe("(p) MCP surface: 4 sharp tools", () => {
   });
 
   test("agents_list roster + drill-down with sessions", async () => {
-    const h = mcpWith(stdRoutes());
+    const h = mcpStd();
     const r: any = await h.dispatch("tools/call", { name: "agents_list", arguments: {} });
     expect(JSON.parse(r.content[0].text).agents[0].id).toBe("a");
     const d: any = await h.dispatch("tools/call", { name: "agents_list", arguments: { agent: "a", sessions: true } });
@@ -1097,7 +1169,7 @@ describe("(p) MCP surface: 4 sharp tools", () => {
   });
 
   test("agents_session new/load + validation", async () => {
-    const h = mcpWith(stdRoutes());
+    const h = mcpStd();
     const n: any = await h.dispatch("tools/call", { name: "agents_session", arguments: { agent: "a", action: "new" } });
     expect(JSON.parse(n.content[0].text).sessionId).toBe("s-new-1");
     const l: any = await h.dispatch("tools/call", {
@@ -1114,14 +1186,12 @@ describe("(p) MCP surface: 4 sharp tools", () => {
   });
 
   test("agents_send sync/async/needs_input/taskId-check + image blocks", async () => {
-    const h = mcpWith(
-      stdRoutes({
+    const h = mcpStdOver({
         "/ask": (b: any) => {
           if (b.wait === false) return { taskId: "t_bg", trace: ["a"] };
           return { text: "hi", sessionId: "s1", taskId: "t_sync", images: [{ data: "aGk=", mimeType: "image/png" }] };
         },
-      }),
-    );
+    });
     const sync: any = await h.dispatch("tools/call", {
       name: "agents_send",
       arguments: { to: "a", prompt: "hi" },
@@ -1143,7 +1213,7 @@ describe("(p) MCP surface: 4 sharp tools", () => {
   });
 
   test("agents_send surfaces needs_input with respond hint", async () => {
-    const h = mcpWith(stdRoutes());
+    const h = mcpStd();
     const r: any = await h.dispatch("tools/call", { name: "agents_send", arguments: { to: "a", prompt: "need-input" } });
     const rText = r.content.map((c: any) => c.text ?? "").join("\n");
     expect(rText).toContain("needs_input");
@@ -1152,8 +1222,7 @@ describe("(p) MCP surface: 4 sharp tools", () => {
 
   test("agents_task check/wait/respond/cancel", async () => {
     const seen: string[] = [];
-    const h = mcpWith(
-      stdRoutes({
+    const h = mcpStdOver({
         "/tasks/t_run/cancel": () => {
           seen.push("cancel");
           return { task: { id: "t_run", status: "cancelled" } };
@@ -1162,8 +1231,7 @@ describe("(p) MCP surface: 4 sharp tools", () => {
           seen.push("respond");
           return { task: { id: "t_ni", status: "done", text: "go" } };
         },
-      }),
-    );
+    });
     const check: any = await h.dispatch("tools/call", { name: "agents_task", arguments: { taskId: "t_run" } });
     expect(JSON.parse(check.content[0].text).status).toBe("running");
     const waited: any = await h.dispatch("tools/call", {
@@ -1188,9 +1256,47 @@ describe("(p) MCP surface: 4 sharp tools", () => {
   });
 
   test("notifications/progress is accepted; cancelled aborts inflight", async () => {
-    const h = mcpWith(stdRoutes());
+    const h = mcpStd();
     expect(await h.dispatch("notifications/progress", {})).toBeNull();
+    // Cancelling an unknown id is a no-op.
     expect(await h.dispatch("notifications/cancelled", { requestId: "nope" })).toBeNull();
+  });
+
+  test("notifications/cancelled rejects a known in-flight request with -32800", async () => {
+    let releaseWait!: () => void;
+    const waitGate = new Promise<void>((r) => {
+      releaseWait = r;
+    });
+    const h = mcpWith({
+      "/tasks/wait": async (_body, signal) => {
+        await new Promise<void>((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new DOMException("Aborted", "AbortError"));
+            return;
+          }
+          const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+          signal?.addEventListener("abort", onAbort, { once: true });
+          waitGate.then(() => {
+            signal?.removeEventListener("abort", onAbort);
+            resolve();
+          });
+        });
+        return { tasks: [] };
+      },
+    });
+    try {
+      const pending = h.dispatch(
+        "tools/call",
+        { name: "agents_task", arguments: { taskIds: ["t1"], wait: "any" } },
+        4242,
+      );
+      await waitFor(() => h.inflight.has(4242));
+      await h.dispatch("notifications/cancelled", { requestId: 4242 });
+      await expect(pending).rejects.toMatchObject({ code: -32800 });
+      expect(h.inflight.has(4242)).toBe(false);
+    } finally {
+      releaseWait();
+    }
   });
 });
 
@@ -1276,6 +1382,10 @@ describe("(q) trace inheritance for paired peers", () => {
   });
 
   test("no running inbound task -> unchanged trace; owner never inherits", async () => {
+    let releaseBg!: () => void;
+    const bgGate = new Promise<void>((r) => {
+      releaseBg = r;
+    });
     const d = createDaemon({
       autoDiscover: false,
       configPath: tmpConfig(),
@@ -1284,7 +1394,12 @@ describe("(q) trace inheritance for paired peers", () => {
         { id: "opencode", kind: "acp", acp: { command: "opencode", args: ["acp"] } },
         { id: "phone", kind: "acp", acp: { command: "true", args: [] } },
       ],
-      acpAsk: async (peer) => ({ text: `hello from ${peer.id}`, sessionId: "s" }),
+      acpAsk: async (peer, prompt) => {
+        // Hold the background turn open so the owner check below really
+        // runs against a live turn.
+        if (String(prompt) === "bg") await bgGate;
+        return { text: `hello from ${peer.id}`, sessionId: "s" };
+      },
     });
     const phoneTok = await pairPhone(d, "tok-inherit-2");
 
@@ -1324,6 +1439,7 @@ describe("(q) trace inheritance for paired peers", () => {
       // No inherited ["opencode","phone",...] prefix: just caller trace + target.
       expect(ownerAsk.json.trace).toEqual(["a", "b", "opencode"]);
     } finally {
+      releaseBg();
       await post(d, `/tasks/${bg.json.taskId}/cancel`, {}, "tok-inherit-2");
     }
   });
@@ -1410,9 +1526,9 @@ describe("(q) trace inheritance for paired peers", () => {
 });
 
 describe("(r) adapter createAcpServer / serveAcp round-trip", () => {
-  const adapterPath = new URL("./adapter.ts", import.meta.url).pathname;
+  const adapterPath = fileURLToPath(new URL("../src/adapter.ts", import.meta.url));
   function tmpServer(code: string): string {
-    const p = `/tmp/agents-adapter-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    const p = tmpPath(`adapter-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`);
     writeFileSync(p, code);
     return p;
   }
@@ -1458,8 +1574,11 @@ describe("(r) adapter createAcpServer / serveAcp round-trip", () => {
   });
 
   test("session/cancel aborts an in-flight ask", async () => {
+    // Fixture records adapter-side cancellation in a file: the test must
+    // observe the abort server-side, not just the local rejection.
+    const flag = tmpPath(`cancelled-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
     const f = tmpServer(
-      `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "t", ask: async ({ signal }: any) => { await new Promise((_, rej) => { signal.addEventListener("abort", () => rej(new Error("aborted"))); setTimeout(() => {}, 10000); }); return "late"; } });\n`,
+      `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "t", ask: async ({ signal }: any) => { await new Promise((_, rej) => { signal.addEventListener("abort", () => { void Bun.write(${JSON.stringify(flag)}, "cancelled").catch(() => {}); rej(new Error("aborted")); }); setTimeout(() => {}, 10000); }); return "late"; } });\n`,
     );
     const c = new AcpClient(new StdioAcpTransport("bun", [f]));
     try {
@@ -1473,6 +1592,13 @@ describe("(r) adapter createAcpServer / serveAcp round-trip", () => {
       const res = await Promise.race([p, sleep(3000).then(() => "timeout" as const)]);
       expect(res).not.toBe("timeout");
       expect(String((res as Error)?.message ?? res)).toMatch(/abort/i);
+      await waitFor(async () => {
+        try {
+          return (await Bun.file(flag).text()) === "cancelled";
+        } catch {
+          return false;
+        }
+      }, 5000);
     } finally {
       await c.close();
     }
@@ -1482,25 +1608,29 @@ describe("(r) adapter createAcpServer / serveAcp round-trip", () => {
     const f = tmpServer(
       `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "t", ask: async () => "x" });\n`,
     );
-    const proc: any = Bun.spawn(["bun", f], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    let proc: any = null;
     try {
-      (proc.stdin as any)?.write?.("");
-    } catch {}
-    try {
-      (proc.stdin as any)?.end?.();
-    } catch {}
-    // Force-close stdin if end() is unavailable.
-    try {
-      proc.stdin?.close?.();
-    } catch {}
-    const code = await Promise.race([
-      proc.exited,
-      sleep(8000).then(() => "timeout" as const),
-    ]);
-    expect(code).not.toBe("timeout");
-    try {
-      proc.kill();
-    } catch {}
+      proc = Bun.spawn(["bun", f], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      try {
+        (proc.stdin as any)?.write?.("");
+      } catch {}
+      try {
+        (proc.stdin as any)?.end?.();
+      } catch {}
+      // Force-close stdin if end() is unavailable.
+      try {
+        proc.stdin?.close?.();
+      } catch {}
+      const code = await Promise.race([
+        proc.exited,
+        sleep(8000).then(() => "timeout" as const),
+      ]);
+      expect(code).toBe(0);
+    } finally {
+      try {
+        proc?.kill();
+      } catch {}
+    }
   });
 
   test("createAcpServer handles initialize/session-new/prompt/unknown directly", async () => {
@@ -1536,7 +1666,7 @@ describe("(r) adapter createAcpServer / serveAcp round-trip", () => {
 });
 
 describe("(s) wrap end-to-end through AcpClient", () => {
-  const indexPath = new URL("./index.ts", import.meta.url).pathname;
+  const indexPath = fileURLToPath(new URL("../src/index.ts", import.meta.url));
 
   function wrapClient(extraArgs: string[]): AcpClient {
     return new AcpClient(new StdioAcpTransport("bun", [indexPath, "wrap", ...extraArgs]));
@@ -1606,7 +1736,16 @@ describe("(s) wrap end-to-end through AcpClient", () => {
   });
 
   test("session/cancel kills a slow child", async () => {
-    const c = wrapClient(["--", "sh", "-c", "sleep 10"]);
+    // The child records SIGTERM itself: proves the abort reached the
+    // wrapped process, not just the local ACP request. (A shell trap is
+    // not used: dash defers traps while waiting on a foreground child.)
+    const flag = tmpPath(`wrapkill-${Date.now()}-${Math.random().toString(36).slice(2)}.txt`);
+    const wrapper = tmpPath(`wrapchild-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`);
+    writeFileSync(
+      wrapper,
+      `const flag = ${JSON.stringify(flag)};\nprocess.on("SIGTERM", async () => {\n  try { await Bun.write(flag, "killed"); } catch {}\n  process.exit(143);\n});\nawait new Promise(() => {});\n`,
+    );
+    const c = wrapClient(["--", "bun", wrapper]);
     try {
       const ctl = new AbortController();
       const p = c.ask("slow", { signal: ctl.signal }).then(
@@ -1618,6 +1757,13 @@ describe("(s) wrap end-to-end through AcpClient", () => {
       const res = await Promise.race([p, sleep(5000).then(() => "timeout" as const)]);
       expect(res).not.toBe("timeout");
       expect(res).not.toBe("resolved");
+      await waitFor(async () => {
+        try {
+          return (await Bun.file(flag).text()).trim() === "killed";
+        } catch {
+          return false;
+        }
+      }, 5000);
     } finally {
       await c.close();
     }
@@ -1928,9 +2074,38 @@ describe("(u) AcpClient v0.2 surface + HttpPullAcpTransport", () => {
     const c = getAcpClient("true", ["__idle_test__"]);
     c.idleTimeoutMs = 1;
     c.lastUsed = Date.now() - 10_000;
-    const n = await (await import("./acp")).reapIdleClients();
+    const n = await (await import("../src/acp")).reapIdleClients();
     expect(n).toBeGreaterThanOrEqual(1);
     expect(c.closed).toBe(true);
+  });
+
+  test("replacement clients never reuse request ids (stale replies cannot resolve new requests)", async () => {
+    const t = new HttpPullAcpTransport("regen");
+    const c1 = new AcpClient(t);
+    // Fire (but never answer) a request on the old client, then retire it
+    // the way a reconnect does: close + build a replacement over a fresh
+    // transport. A delayed reply carrying the old id must not resolve the
+    // replacement's pending request.
+    const p1 = c1.request("session/new", {});
+    void p1.catch(() => {}); // settled explicitly below via expect().rejects
+    const oldIds = t.outbound.map((m: any) => m.id);
+    expect(oldIds.length).toBeGreaterThan(0);
+    await c1.close().catch(() => {});
+    const t2 = new HttpPullAcpTransport("regen");
+    const c2 = new AcpClient(t2);
+    const p2 = c2.request("session/new", {});
+    await waitFor(() => t2.outbound.length > 0, 2000);
+    const newId = (t2.outbound as any[]).map((m: any) => m.id).pop();
+    expect(oldIds).not.toContain(newId);
+    // Old replies (every id the retired client used) leave p2 pending.
+    for (const id of oldIds) t2.deliver({ jsonrpc: "2.0", id, result: { sessionId: "stale" } });
+    const quick = await Promise.race([p2.then(() => "resolved" as const), sleep(100).then(() => "pending" as const)]);
+    expect(quick).toBe("pending");
+    // Its own reply resolves normally; the retired request rejects on close.
+    t2.deliver({ jsonrpc: "2.0", id: newId, result: { sessionId: "s-new" } });
+    await expect(p2).resolves.toMatchObject({ sessionId: "s-new" });
+    await expect(p1).rejects.toThrow(/closed/);
+    await c2.close().catch(() => {});
   });
 
   test("HttpPullAcpTransport queues outbound, delivers inbound, 15s grace offline", async () => {
@@ -2099,40 +2274,47 @@ describe("(w) HTTP pull-loop /join/* routes + full round-trip", () => {
       extraPeers: [{ id: "worker1", kind: "acp", acp: { command: "true", args: [] } }],
     });
     const tok = await pairPeer(d, "tok-pull2", "edge-w");
-    // Register a pull-loop worker peer (as if it polled GET /join/next).
-    const transport = new HttpPullAcpTransport("worker1");
-    (d.peers as any).set("worker1", {
-      id: "worker1",
-      kind: "acp",
-      inbound: true,
-      pull: true,
-      busy: 0,
-      semActive: 0,
-      semQueue: [],
-      pullTransport: transport,
-      inboundOpen: true,
-    });
-    const asked = await post(d, "/ask", { to: "worker1", prompt: "hi pull", wait: false }, "tok-pull2");
+    // H drives the worker side with the owner token (a paired peer may
+    // only poll its own queue; the owner may poll any worker's).
+    const H = async (method: string, path: string, body?: any, token = "tok-pull2") => {
+      const res = await d.handleFetch(
+        new Request(`http://daemon${path}`, {
+          method,
+          headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        }),
+      );
+      return { status: res.status, json: await res.json() };
+    };
+    // Register the pull-loop worker peer through its first HTTP poll
+    // (no direct transport manipulation): the owner ask would 404 before.
+    const pre = await post(d, "/ask", { to: "plw", prompt: "hi", wait: false }, "tok-pull2");
+    expect(pre.status).toBe(404);
+    const reg = await H("GET", "/join/next?id=plw");
+    expect(reg.status).toBe(200);
+    const asked = await post(d, "/ask", { to: "plw", prompt: "hi pull", wait: false }, "tok-pull2");
     expect(asked.status).toBe(200);
     const taskId: string = asked.json.taskId;
+    // Drive the whole turn through the HTTP routes: poll for daemon
+    // frames, answer them, stream an update, reply to the prompt.
     const t0 = Date.now();
     for (let i = 0; i < 400; i++) {
-      for (const m of transport.outbound.splice(0)) {
-        const msg: any = m;
-        if (msg.id === undefined || msg.id === null) continue;
-        if (msg.method === "initialize") {
-          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentInfo: { name: "w" }, agentCapabilities: {} } });
-        } else if (msg.method === "session/new") {
-          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess-pull-1" } });
-        } else if (msg.method === "session/prompt") {
-          transport.deliver({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: { sessionId: "sess-pull-1", update: { sessionUpdate: "agent_message_chunk", content: { text: "pull answer" } } },
+      const polled = await H("GET", "/join/next?id=plw");
+      expect(polled.status).toBe(200);
+      for (const m of (polled.json as any).messages ?? []) {
+        if (m.id === undefined || m.id === null) continue;
+        if (m.method === "initialize") {
+          await H("POST", `/join/reply/${m.id}`, { result: { protocolVersion: 1, agentInfo: { name: "w" }, agentCapabilities: {} } });
+        } else if (m.method === "session/new") {
+          await H("POST", `/join/reply/${m.id}`, { result: { sessionId: "sess-pull-1" } });
+        } else if (m.method === "session/prompt") {
+          await H("POST", "/join/update", {
+            sessionId: "sess-pull-1",
+            update: { sessionUpdate: "agent_message_chunk", content: { text: "pull answer" } },
           });
-          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          await H("POST", `/join/reply/${m.id}`, { result: { stopReason: "end_turn" } });
         } else {
-          transport.deliver({ jsonrpc: "2.0", id: msg.id, result: {} });
+          await H("POST", `/join/reply/${m.id}`, { result: {} });
         }
       }
       const cur = await get(d, `/tasks/${taskId}`, "tok-pull2");
@@ -2144,7 +2326,7 @@ describe("(w) HTTP pull-loop /join/* routes + full round-trip", () => {
     expect(done.json.task.status).toBe("done");
     expect(done.json.task.text).toBe("pull answer");
     void tok;
-  });
+  }, 60_000);
 });
 
 describe("(x) description, concurrency, disk capability cache", () => {
@@ -2175,7 +2357,7 @@ describe("(x) description, concurrency, disk capability cache", () => {
 
   test("POST /peers persists description/concurrency; GET /agents/:id probes live", async () => {
     const cfg = tmpConfig();
-    const cache = `/tmp/agents-cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+    const cache = tmpPath(`cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
     const d = createDaemon({ autoDiscover: false, configPath: cfg, cachePath: cache, authToken: "tok-meta" });
     const added = await post(
       d,
@@ -2194,7 +2376,7 @@ describe("(x) description, concurrency, disk capability cache", () => {
   });
 
   test("capability cache is written on ask and reused without spawning", async () => {
-    const cache = `/tmp/agents-cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
+    const cache = tmpPath(`cache-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
     const d = createDaemon({
       autoDiscover: false,
       configPath: tmpConfig(),
@@ -2212,6 +2394,7 @@ describe("(x) description, concurrency, disk capability cache", () => {
   test("concurrency:1 serializes overlapping turns FIFO", async () => {
     const starts: number[] = [];
     const ends: number[] = [];
+    const started: string[] = [];
     let release!: () => void;
     let gate = new Promise<void>((r) => {
       release = r;
@@ -2221,7 +2404,8 @@ describe("(x) description, concurrency, disk capability cache", () => {
       configPath: tmpConfig(),
       authToken: "tok-conc",
       extraPeers: [{ id: "slow", kind: "acp", acp: { command: "true", args: [] }, concurrency: 1 }],
-      acpAsk: async () => {
+      acpAsk: async (_peer, prompt) => {
+        started.push(String(prompt));
         starts.push(Date.now());
         await gate;
         ends.push(Date.now());
@@ -2244,6 +2428,8 @@ describe("(x) description, concurrency, disk capability cache", () => {
     expect(starts.length).toBe(2);
     expect(ends.length).toBe(2);
     expect(starts[1]).toBeGreaterThanOrEqual(ends[0]);
+    // FIFO by identity, not just non-overlap: "two" must start after "one".
+    expect(started).toEqual(["one", "two"]);
     void gate;
   });
 });
@@ -2303,7 +2489,7 @@ describe("(y) sticky-session parallel safety", () => {
 });
 
 describe("(z) needs_input tasks + /tasks/wait + respond + verbose", () => {
-  function needsDaemon(): Daemon {
+  function needsDaemon(gateRef?: { gate: Promise<void> }): Daemon {
     let n = 0;
     return createDaemon({
       autoDiscover: false,
@@ -2312,6 +2498,9 @@ describe("(z) needs_input tasks + /tasks/wait + respond + verbose", () => {
       extraPeers: [{ id: "w", kind: "acp", acp: { command: "true", args: [] } }],
       acpAsk: async (_peer, prompt, o) => {
         if (prompt === "need-permission" && !o.sessionId) {
+          // Hold the mock's input response behind the gate when the test
+          // wants the wait to start while the turn is still running.
+          if (gateRef) await gateRef.gate;
           return { text: "", needsInput: true, pendingInput: { kind: "permission", question: "Proceed?" } } as any;
         }
         return {
@@ -2325,24 +2514,36 @@ describe("(z) needs_input tasks + /tasks/wait + respond + verbose", () => {
   }
 
   test("ask reports needs_input; wait wakes immediately; respond completes", async () => {
-    const d = needsDaemon();
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const d = needsDaemon({ gate });
     const started = await post(d, "/ask", { to: "w", prompt: "need-permission", wait: false }, "tok-ni");
     expect(started.status).toBe(200);
     const id: string = started.json.taskId;
-    await waitFor(async () => {
-      const cur = await get(d, `/tasks/${id}`, "tok-ni");
-      return cur.json.task.status === "needs_input";
-    });
+    // Start waiting while the turn is still running (mock held at the
+    // gate), then release: the wait must wake with needs_input, proving
+    // it observed the transition rather than a steady state.
+    try {
+      const waitedP = post(d, "/tasks/wait", { taskIds: [id], wait: "any", timeoutMs: 8000 }, "tok-ni");
+      await sleep(200);
+      const mid = await get(d, `/tasks/${id}`, "tok-ni");
+      expect(mid.json.task.status).toBe("running");
+      release();
+      const waited = await waitedP;
+      expect(waited.status).toBe(200);
+      expect(waited.json.tasks[0].status).toBe("needs_input");
+    } finally {
+      release();
+    }
     const cur = await get(d, `/tasks/${id}`, "tok-ni");
     expect(cur.json.task.pendingInput).toMatchObject({ kind: "permission" });
-    const waited = await post(d, "/tasks/wait", { taskIds: [id], wait: "any", timeoutMs: 2000 }, "tok-ni");
-    expect(waited.status).toBe(200);
-    expect(waited.json.tasks[0].status).toBe("needs_input");
     const resp = await post(d, `/tasks/${id}/respond`, { response: "go ahead" }, "tok-ni");
     expect(resp.status).toBe(200);
     expect(resp.json.task.status).toBe("done");
     expect(resp.json.task.text).toBe("go ahead");
-  });
+  }, 30_000);
 
   test("wait all + timeout returns running; verbose task detail", async () => {
     let release!: () => void;
@@ -2451,8 +2652,8 @@ describe("(aa) session routes", () => {
 });
 
 describe("(ab) agents bridge (wrap alias) + verify TCK", () => {
-  const indexPath = new URL("./index.ts", import.meta.url).pathname;
-  const adapterPath = new URL("./adapter.ts", import.meta.url).pathname;
+  const indexPath = fileURLToPath(new URL("../src/index.ts", import.meta.url));
+  const adapterPath = fileURLToPath(new URL("../src/adapter.ts", import.meta.url));
 
   function bridgeClient(extraArgs: string[]): AcpClient {
     return new AcpClient(new StdioAcpTransport("bun", [indexPath, "bridge", ...extraArgs]));
@@ -2478,7 +2679,7 @@ describe("(ab) agents bridge (wrap alias) + verify TCK", () => {
   });
 
   test("bridge --worker spawns child with $ACP_RUNTIME and serves turns", async () => {
-    const worker = `/tmp/agents-worker-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    const worker = tmpPath(`worker-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`);
     writeFileSync(
       worker,
       `const base = process.env.ACP_RUNTIME!;
@@ -2508,10 +2709,10 @@ await new Promise((rr) => setTimeout(rr, 300));
     } finally {
       await c.close();
     }
-  });
+  }, 60_000);
 
   test("verify TCK passes against the adapter echo script", async () => {
-    const f = `/tmp/agents-verify-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    const f = tmpPath(`verify-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`);
     writeFileSync(
       f,
       `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "v", ask: async () => "verify me" });\n`,
@@ -2523,12 +2724,12 @@ await new Promise((rr) => setTimeout(rr, 300));
   });
 
   test("verifyAcpClient reports capabilities; verify fails cleanly on bad target", async () => {
-    const f = `/tmp/agents-verify2-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`;
+    const f = tmpPath(`verify2-${Date.now()}-${Math.random().toString(36).slice(2)}.ts`);
     writeFileSync(
       f,
       `import { serveAcp } from ${JSON.stringify(adapterPath)};\nawait serveAcp({ name: "v2", ask: async () => "ok" });\n`,
     );
-    const { AcpClient: C, StdioAcpTransport: T } = await import("./acp");
+    const { AcpClient: C, StdioAcpTransport: T } = await import("../src/acp");
     const client = new C(new T("bun", [f]));
     try {
       const report = await verifyAcpClient(client, "unit");

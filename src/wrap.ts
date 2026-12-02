@@ -1,6 +1,7 @@
 // Universal CLI-to-ACP shell: turns any stdin/stdout CLI into an ACP agent.
 // Syntax: agents wrap [--name <name>] [--extract <dot.path>] [--timeout <ms>] -- <command> [args...]
 import { serveAcp } from "./adapter";
+import { liveEnv } from "./acp";
 
 export interface WrapArgs {
   name: string;
@@ -48,6 +49,168 @@ export function parseWrapArgs(argv: string[]): WrapArgs {
   return { name, extract, timeout, command };
 }
 
+/** Bounded stdout collector for --extract: keeps a bounded complete-output
+ * candidate for whole-document JSON (used only when never truncated), a
+ * bounded raw tail for exit diagnostics, and the last standalone record:
+ * a complete line that parses as JSON while the bracket depth is zero
+ * (JSONL streams, indented or not, scalars included). Lines nested inside
+ * a pretty-printed document are excluded by depth, not by indentation.
+ * Contract: later diagnostic output never discards a valid reply, but when
+ * the most recent record itself exceeds the record limit extraction fails
+ * with an explicit size error instead of returning a stale earlier reply.
+ * Only JSON-looking lines count as records: huge diagnostic lines are
+ * ignored. */
+export const MAX_EXTRACT_TAIL = 1 << 20; // 1 MiB raw tail (exit diagnostics)
+export const MAX_EXTRACT_RECORD = 8 << 20; // 8 MiB cap for one JSON record
+export const MAX_EXTRACT_TOTAL = 8 << 20; // 8 MiB cap for the whole document
+
+export function createExtractCollector(): {
+  feed: (chunk: string) => void;
+  tail: () => string;
+  result: (path: string) => string;
+} {
+  let tail = "";
+  // Complete output retained only while it fits the bound; once truncated,
+  // whole-document parsing falls back to tail/lastJson (see result).
+  let full = "";
+  let fullTruncated = false;
+  let lineBuf = "";
+  // While true, bytes are part of an oversized record: ignore everything
+  // through its next newline so a later fragment can never parse as a
+  // reply, and exclude it from the tail fallback (see feed).
+  let discarding = false;
+  let lastJson = "";
+  let oversizeRecord = false;
+  // Bracket depth at the current position (string-aware, reset per line:
+  // raw newlines cannot occur inside JSON strings, so every line starts
+  // outside a string). A line that starts at depth 0 is a standalone
+  // record candidate; nested pretty-print lines are excluded even when
+  // they happen to parse as JSON. Diagnostics with unbalanced braces can
+  // poison the depth until the next accepted candidate re-syncs it; the
+  // whole-document path is unaffected.
+  let depth = 0;
+  const scanLine = (line: string): void => {
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i];
+      if (inStr) {
+        if (esc) esc = false;
+        else if (ch === "\\") esc = true;
+        else if (ch === '"') inStr = false;
+      } else if (ch === '"') inStr = true;
+      else if (ch === "{" || ch === "[") depth += 1;
+      else if (ch === "}" || ch === "]") depth = Math.max(0, depth - 1);
+    }
+  };
+  // One trailing CR belongs to the line break, not the record: strip it
+  // before measuring so a chunk split between \r and \n cannot push an
+  // exactly-at-limit record over the cap.
+  const stripCR = (line: string): string => (line.endsWith("\r") ? line.slice(0, -1) : line);
+  // A line is a record candidate when it starts a top-level value: depth 0
+  // with optional leading whitespace, then {, [, or a scalar start. The
+  // value itself must still parse (checked by callers).
+  const isRecordStart = (line: string): boolean => {
+    if (depth !== 0) return false;
+    const t = line.trimStart();
+    if (!t) return false;
+    const c = t[0];
+    return c === "{" || c === "[" || c === '"' || c === "-" || (c >= "0" && c <= "9") || c === "t" || c === "f" || c === "n";
+  };
+  return {
+    feed: (chunk: string): void => {
+      if (!fullTruncated) {
+        if (full.length + chunk.length <= MAX_EXTRACT_TOTAL) full += chunk;
+        else fullTruncated = true;
+      }
+      tail += chunk;
+      if (tail.length > MAX_EXTRACT_TAIL) tail = tail.slice(-MAX_EXTRACT_TAIL);
+      let text = lineBuf + chunk;
+      lineBuf = "";
+      if (discarding) {
+        const nl = text.indexOf("\n");
+        if (nl < 0) return; // still inside the oversized record
+        text = text.slice(nl + 1);
+        discarding = false;
+      }
+      const parts = text.split("\n");
+      lineBuf = parts.pop() ?? "";
+      // Complete lines are processed in stdout order BEFORE the trailing
+      // partial line is evaluated below: a later oversized record must not
+      // set the flag before an earlier valid reply is parsed (only a later
+      // valid record clears it).
+      for (const part of parts) {
+        const line = stripCR(part);
+        if (!line.trim()) {
+          scanLine(part);
+          continue;
+        }
+        const topLevel = depth === 0;
+        // Only top-level lines qualify as records; oversized JSON-looking
+        // lines set the size flag; huge diagnostic lines are ignored.
+        if (line.length > MAX_EXTRACT_RECORD) {
+          if (isRecordStart(line)) oversizeRecord = true;
+        } else if (topLevel && parsesAsJson(line)) {
+          lastJson = line.trim();
+          oversizeRecord = false;
+        }
+        scanLine(part);
+      }
+      // The trailing partial line is evaluated only after all complete
+      // lines, in stdout order.
+      const bufLen = lineBuf.endsWith("\r") ? lineBuf.length - 1 : lineBuf.length;
+      if (bufLen > MAX_EXTRACT_RECORD) {
+        // A single record bigger than the cap: drop it through its next
+        // newline and report oversize at extract time.
+        if (isRecordStart(lineBuf)) oversizeRecord = true;
+        lineBuf = "";
+        discarding = true;
+      }
+    },
+    tail: (): string => tail,
+    result: (path: string): string => {
+      // A pending final line (stdout without trailing newline) is the
+      // newest record: consider it before the last newline-terminated one.
+      // Never while discarding (it would be a fragment of the oversized
+      // record, not a new line).
+      if (!discarding) {
+        const pendingLine = lineBuf.trim();
+        if (pendingLine && pendingLine.length <= MAX_EXTRACT_RECORD && isRecordStart(lineBuf) && parsesAsJson(pendingLine)) {
+          lastJson = pendingLine;
+          oversizeRecord = false;
+        }
+      }
+      // Whole-document (possibly multi-line) JSON wins when the complete
+      // output was retained: propagate extractJsonPath errors (missing
+      // path, surfaced error/remediation) exactly as before.
+      if (!fullTruncated && parsesAsJson(full)) return extractJsonPath(full, path);
+      // Otherwise the most recent oversized record fails instead of
+      // returning a stale earlier reply...
+      if (oversizeRecord) {
+        throw new Error(`extract: a JSON record exceeded the ${MAX_EXTRACT_RECORD}-byte limit for path '${path}'`);
+      }
+      // ...and only complete, size-checked records qualify: the raw tail
+      // is kept for exit diagnostics, never parsed (it may start inside
+      // a discarded record and shadow the real reply).
+      if (lastJson) return extractJsonPath(lastJson, path);
+      if (fullTruncated) {
+        throw new Error(`extract: output exceeded the ${MAX_EXTRACT_TOTAL}-byte total limit for path '${path}'`);
+      }
+      return extractJsonPath(full, path);
+    },
+  };
+}
+
+function parsesAsJson(doc: string): boolean {
+  const t = doc.trim();
+  if (!t) return false;
+  try {
+    JSON.parse(t);
+    return true;
+  } catch {
+    return false;
+  }
+}
 /** Extract a dot-path field from JSON, with last-valid-line fallback + error surfacing. */
 export function extractJsonPath(raw: string, path: string): string {
   let obj: any = null;
@@ -114,12 +277,11 @@ export async function runWrap(argv: string[]): Promise<void> {
           stdin: usesArgPlaceholder ? "ignore" : "pipe",
           stdout: "pipe",
           stderr: "pipe",
-          env: {
-            ...process.env,
+          env: liveEnv({
             AGENTS_PROMPT: prompt,
             AGENTS_SESSION_ID: sessionId,
             AGENTS_CWD: cwd,
-          },
+          }),
         });
       } catch (e) {
         throw new Error(`wrap spawn failed: ${command[0]}: ${(e as Error).message}`);
@@ -222,8 +384,8 @@ export async function runWrap(argv: string[]): Promise<void> {
         return;
       }
 
-      // --extract mode: collect stdout, check exit code, extract path.
-      let out = "";
+      // --extract mode: collect stdout (bounded), check exit code, extract path.
+      const collector = createExtractCollector();
       try {
         const stream = proc.stdout as ReadableStream<Uint8Array> | undefined;
         if (stream) {
@@ -231,13 +393,14 @@ export async function runWrap(argv: string[]): Promise<void> {
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
-            out += dec.decode(value, { stream: true });
+            collector.feed(dec.decode(value, { stream: true }));
           }
-          out += dec.decode();
+          collector.feed(dec.decode());
         }
       } catch (e) {
         if (!signal.aborted) throw e;
       }
+      const out = collector.tail();
       const code = await proc.exited;
       const stderr = await stderrPromise;
       if (timer) clearTimeout(timer);
@@ -248,8 +411,7 @@ export async function runWrap(argv: string[]): Promise<void> {
         const tail = stderr.trim() || out.trim().slice(-2000);
         throw new Error(`wrap command exited (${code}): ${tail.slice(0, 2000)}`);
       }
-      const result = extractJsonPath(out, extract);
-      emit(result);
+      emit(collector.result(extract));
       return;
     },
   });

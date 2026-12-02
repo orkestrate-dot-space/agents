@@ -6,7 +6,7 @@
 
 import { daemonBase, ensureDaemon, loadOwnerToken } from "./daemon";
 
-export const MCP_VERSION = "0.2.0";
+export const MCP_VERSION = "0.3.0";
 
 export type DaemonTransport = (path: string, init?: RequestInit) => Promise<any>;
 
@@ -22,6 +22,23 @@ function mcpError(code: number, message: string, data?: unknown): any {
 
 function textBlock(text: string): any {
   return { type: "text", text };
+}
+
+function clampTimeoutMs(v: unknown, fallback = 30_000): number {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(120_000, n));
+}
+
+function preserveTransportError(e: unknown): any {
+  // Cancellation was already checked by the caller. Preserve any thrown
+  // value carrying a numeric JSON-RPC code (Error or plain object) with
+  // its data; only code-less failures become -32603.
+  const code = (e as any)?.code;
+  if (typeof code === "number") {
+    return { code, message: String((e as any)?.message ?? "transport error"), ...((e as any)?.data !== undefined ? { data: (e as any).data } : {}) };
+  }
+  return mcpError(-32603, (e as Error)?.message ?? String(e));
 }
 
 function toContent(result: any): any[] {
@@ -62,7 +79,6 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
     });
 
   let callerId = opts.as ?? "unknown";
-  let progressToken: string | number | undefined;
   const inflight = new Map<string | number, AbortController>();
 
   async function dispatch(method: string, params: any = {}, reqId?: string | number): Promise<any> {
@@ -171,21 +187,39 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
         const name = params?.name;
         const args = params?.arguments ?? {};
         if (name === "agents_list") {
-          if (typeof args.agent === "string" && args.agent) {
-            const r = await transport(`/agents/${encodeURIComponent(args.agent)}${args.refresh ? "?refresh=1" : ""}`);
-            let sessions: any = undefined;
-            if (args.sessions) {
-              try {
-                sessions = await transport("/sessions/list", {
-                  method: "POST",
-                  body: JSON.stringify({ to: args.agent }),
-                });
-              } catch {}
+          // Register even read-only roster fetches so stdin EOF (or a
+          // client cancellation) can abort a slow refresh probe.
+          const lctl = new AbortController();
+          if (reqId !== undefined) inflight.set(reqId, lctl);
+          try {
+            if (typeof args.agent === "string" && args.agent) {
+              const r = await transport(`/agents/${encodeURIComponent(args.agent)}${args.refresh ? "?refresh=1" : ""}`, {
+                signal: lctl.signal,
+              });
+              let sessions: any = undefined;
+              if (args.sessions) {
+                try {
+                  sessions = await transport("/sessions/list", {
+                    method: "POST",
+                    body: JSON.stringify({ to: args.agent }),
+                    signal: lctl.signal,
+                  });
+                } catch (e) {
+                  // Cancellation must propagate as -32800; ordinary
+                  // optional-session failures stay best-effort.
+                  if (lctl.signal.aborted) throw e;
+                }
+              }
+              return { content: [textBlock(JSON.stringify({ ...(r as any)?.agent, ...(sessions ? { sessions } : {}) }))] };
             }
-            return { content: [textBlock(JSON.stringify({ ...(r as any)?.agent, ...(sessions ? { sessions } : {}) }))] };
+            const r = await transport(`/agents${args.refresh ? "?refresh=1" : ""}`, { signal: lctl.signal });
+            return { content: [textBlock(JSON.stringify(r))] };
+          } catch (e) {
+            if (lctl.signal.aborted) throw mcpError(-32800, "request cancelled");
+            throw preserveTransportError(e);
+          } finally {
+            if (reqId !== undefined) inflight.delete(reqId);
           }
-          const r = await transport(`/agents${args.refresh ? "?refresh=1" : ""}`);
-          return { content: [textBlock(JSON.stringify(r))] };
         }
         if (name === "agents_session") {
           if (typeof args.agent !== "string" || typeof args.action !== "string") {
@@ -243,8 +277,6 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
               }),
               signal: ctl.signal,
             });
-            progressToken = params?._meta?.progressToken;
-            void progressToken;
             let hint = "";
             if ((r as any)?.status === "needs_input") {
               hint = `Respond with agents_task {"taskId": "${(r as any).taskId}", "respond": ...}.`;
@@ -256,7 +288,7 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
             return { content: blocks };
           } catch (e) {
             if (ctl.signal.aborted) throw mcpError(-32800, "request cancelled");
-            throw mcpError(-32603, (e as Error).message);
+            throw preserveTransportError(e);
           } finally {
             if (reqId !== undefined) inflight.delete(reqId);
           }
@@ -267,25 +299,56 @@ export function createMcpHandler(opts: McpHandlerOptions = {}) {
             : typeof args.taskId === "string"
               ? [args.taskId]
               : [];
+          if (!ids.length) throw mcpError(-32602, "agents_task needs {taskId} or {taskIds + wait}");
           if (args.cancel) {
-            if (!ids.length) throw mcpError(-32602, "agents_task cancel needs {taskId}");
             const r = await transport(`/tasks/${encodeURIComponent(ids[0])}/cancel`, { method: "POST", body: "{}" });
             return { content: [textBlock(JSON.stringify(r.task ?? r))] };
           }
           if (args.respond !== undefined) {
-            if (!ids.length) throw mcpError(-32602, "agents_task respond needs {taskId}");
-            const r = await transport(`/tasks/${encodeURIComponent(ids[0])}/respond`, {
-              method: "POST",
-              body: JSON.stringify({ response: args.respond, wait: args.wait !== false }),
-            });
-            return { content: [textBlock(JSON.stringify(r.task ?? r))] };
+            const rctl = new AbortController();
+            if (reqId !== undefined) inflight.set(reqId, rctl);
+            try {
+              const r = await transport(`/tasks/${encodeURIComponent(ids[0])}/respond`, {
+                method: "POST",
+                body: JSON.stringify({ response: args.respond, wait: args.wait !== false }),
+                signal: rctl.signal,
+              });
+              return { content: [textBlock(JSON.stringify(r.task ?? r))] };
+            } catch (e) {
+              if (rctl.signal.aborted) throw mcpError(-32800, "request cancelled");
+              throw preserveTransportError(e);
+            } finally {
+              if (reqId !== undefined) inflight.delete(reqId);
+            }
           }
-          if (ids.length > 1 || args.wait === "any" || args.wait === "all") {
-            const r = await transport("/tasks/wait", {
-              method: "POST",
-              body: JSON.stringify({ taskIds: ids, wait: args.wait ?? "any", timeoutMs: args.timeoutMs ?? 30_000 }),
-            });
-            return { content: [textBlock(JSON.stringify(r))] };
+          if (ids.length > 1 || args.wait === "any" || args.wait === "all" || args.wait === true) {
+            const wctl = new AbortController();
+            if (reqId !== undefined) inflight.set(reqId, wctl);
+            try {
+              const r = await transport("/tasks/wait", {
+                method: "POST",
+                body: JSON.stringify({
+                  taskIds: ids,
+                  wait: args.wait === "all" ? "all" : "any",
+                  timeoutMs: clampTimeoutMs(args.timeoutMs),
+                }),
+                signal: wctl.signal,
+              });
+              // Preserve verbose: /tasks/wait omits toolCallsVerbose, so
+              // refetch the record when the caller asked for full detail.
+              if (args.verbose && ids.length === 1) {
+                const v = await transport(`/tasks/${encodeURIComponent(ids[0])}?verbose=1`, {
+                  signal: wctl.signal,
+                });
+                return { content: [textBlock(JSON.stringify(v.task ?? v))] };
+              }
+              return { content: [textBlock(JSON.stringify(r))] };
+            } catch (e) {
+              if (wctl.signal.aborted) throw mcpError(-32800, "request cancelled");
+              throw preserveTransportError(e);
+            } finally {
+              if (reqId !== undefined) inflight.delete(reqId);
+            }
           }
           if (ids.length === 1) {
             const r = await transport(`/tasks/${encodeURIComponent(ids[0])}${args.verbose ? "?verbose=1" : ""}`);
@@ -356,6 +419,7 @@ export async function runMcpStdio(argv: string[] = []): Promise<void> {
   };
 
   (process.stdin as any).setEncoding?.("utf8");
+  (process.stdin as any).resume?.();
   (process.stdin as any).on("data", (chunk: string) => {
     buf += String(chunk);
     let i: number;
@@ -365,6 +429,26 @@ export async function runMcpStdio(argv: string[] = []): Promise<void> {
       void onLine(line);
     }
   });
-  // Keep the process alive on stdio.
-  await new Promise(() => {});
+  // Exit cleanly on stdin EOF: abort in-flight requests so a closed pipe
+  // never leaves a zombie process behind.
+  await new Promise<void>((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      for (const ctl of handler.inflight.values()) {
+        try {
+          ctl.abort();
+        } catch {}
+      }
+      handler.inflight.clear();
+      resolve();
+    };
+    (process.stdin as any).on("end", finish);
+    (process.stdin as any).on("close", finish);
+    // If stdin is already ended/closed, finish on next tick.
+    if ((process.stdin as any).readableEnded || (process.stdin as any).destroyed) {
+      setTimeout(finish, 0);
+    }
+  });
 }
