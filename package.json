@@ -14,7 +14,7 @@
     "test": "bun test"
   },
   "dependencies": {
-    "@orkestrate/tenon": "github:orkestrate-dot-space/tenon#v0.1.0"
+    "@orkestrate/tenon": "^0.1.0"
   },
   "license": "MIT",
   "engines": {

@@ -5,11 +5,11 @@
     "": {
       "name": "@orkestrate/agents",
       "dependencies": {
-        "@orkestrate/tenon": "github:orkestrate-dot-space/tenon#v0.1.0",
+        "@orkestrate/tenon": "^0.1.0",
       },
     },
   },
   "packages": {
-    "@orkestrate/tenon": ["@orkestrate/tenon@github:orkestrate-dot-space/tenon#67fab75", { "bin": { "tenon": "./src/bin.ts" } }, "orkestrate-dot-space-tenon-67fab75", "sha512-4ox+Q9LfPSXmeTumd5DGKOSSlAtWMeclaF+8tTlymkd6dZX7VQfBAWkTn89VoyYGrQG9qsDx9gLEzd+beNR49A=="],
+    "@orkestrate/tenon": ["@orkestrate/tenon@0.1.0", "", { "bin": { "tenon": "src/bin.ts" } }, "sha512-AMk3anRZx3jYrO3/55h028yQq4NlN5cKnyAneprzTuZLFL3k+Hs3ydc4kYV0/QC2KptY840zJ8nwWt+qgX9CIQ=="],
   }
 }
